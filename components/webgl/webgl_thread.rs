@@ -40,9 +40,9 @@ use servo_canvas_traits::webgl::WebXRCommand;
 use servo_canvas_traits::webgl::{
     ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
     GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexDataType,
-    TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace, WebGLContextId,
-    WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
-    WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
+    TexFormat, UnpackLayout, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace,
+    WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId,
+    WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
     YAxisTreatment,
 };
@@ -1921,6 +1921,133 @@ impl WebGLImpl {
                         effective_data_type,
                         glow::PixelUnpackData::Slice(Some(&pixels)),
                     );
+                }
+            },
+            WebGLCommand::TexSubImage2DPBO {
+                target,
+                level,
+                xoffset,
+                yoffset,
+                size,
+                format,
+                effective_data_type,
+                unpacking_alignment,
+                unpack_layout,
+                offset,
+            } => unsafe {
+                let has_unpack_layout = unpack_layout != UnpackLayout::default();
+                gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+                if has_unpack_layout {
+                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, unpack_layout.row_length as i32);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_PIXELS, unpack_layout.skip_pixels as i32);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_ROWS, unpack_layout.skip_rows as i32);
+                }
+                gl.tex_sub_image_2d(
+                    target,
+                    level as i32,
+                    xoffset,
+                    yoffset,
+                    size.width as i32,
+                    size.height as i32,
+                    format.as_gl_constant(),
+                    effective_data_type,
+                    PixelUnpackData::BufferOffset(offset as u32),
+                );
+                if has_unpack_layout {
+                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_PIXELS, 0);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_ROWS, 0);
+                }
+            },
+            WebGLCommand::TexSubImage3D {
+                target,
+                level,
+                xoffset,
+                yoffset,
+                zoffset,
+                size,
+                depth,
+                format,
+                data_type,
+                effective_data_type,
+                unpacking_alignment,
+                alpha_treatment,
+                y_axis_treatment,
+                pixel_format,
+                ref data,
+            } => {
+                let Some(pixels) = prepare_pixels(
+                    format,
+                    data_type,
+                    size,
+                    unpacking_alignment,
+                    alpha_treatment,
+                    y_axis_treatment,
+                    pixel_format,
+                    Cow::Borrowed(data),
+                ) else {
+                    return;
+                };
+
+                unsafe {
+                    gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+                    gl.tex_sub_image_3d(
+                        target,
+                        level as i32,
+                        xoffset,
+                        yoffset,
+                        zoffset,
+                        size.width as i32,
+                        size.height as i32,
+                        depth as i32,
+                        format.as_gl_constant(),
+                        effective_data_type,
+                        PixelUnpackData::Slice(Some(&pixels)),
+                    );
+                }
+            },
+            WebGLCommand::TexSubImage3DPBO {
+                target,
+                level,
+                xoffset,
+                yoffset,
+                zoffset,
+                size,
+                depth,
+                format,
+                effective_data_type,
+                unpacking_alignment,
+                unpack_layout,
+                offset,
+            } => unsafe {
+                let has_unpack_layout = unpack_layout != UnpackLayout::default();
+                gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+                if has_unpack_layout {
+                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, unpack_layout.row_length as i32);
+                    gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, unpack_layout.image_height as i32);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_PIXELS, unpack_layout.skip_pixels as i32);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_ROWS, unpack_layout.skip_rows as i32);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_IMAGES, unpack_layout.skip_images as i32);
+                }
+                gl.tex_sub_image_3d(
+                    target,
+                    level as i32,
+                    xoffset,
+                    yoffset,
+                    zoffset,
+                    size.width as i32,
+                    size.height as i32,
+                    depth as i32,
+                    format.as_gl_constant(),
+                    effective_data_type,
+                    PixelUnpackData::BufferOffset(offset as u32),
+                );
+                if has_unpack_layout {
+                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
+                    gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, 0);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_PIXELS, 0);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_ROWS, 0);
+                    gl.pixel_store_i32(gl::UNPACK_SKIP_IMAGES, 0);
                 }
             },
             WebGLCommand::CompressedTexImage2D {

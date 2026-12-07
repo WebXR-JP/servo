@@ -464,6 +464,49 @@ pub enum WebGLCommand {
         pixel_format: Option<PixelFormat>,
         data: TruncatedDebug<GenericSharedMemory>,
     },
+    TexSubImage2DPBO {
+        target: u32,
+        level: u32,
+        xoffset: i32,
+        yoffset: i32,
+        size: Size2D<u32>,
+        format: TexFormat,
+        effective_data_type: u32,
+        unpacking_alignment: u32,
+        unpack_layout: UnpackLayout,
+        offset: i64,
+    },
+    TexSubImage3D {
+        target: u32,
+        level: u32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        size: Size2D<u32>,
+        depth: u32,
+        format: TexFormat,
+        data_type: TexDataType,
+        effective_data_type: u32,
+        unpacking_alignment: u32,
+        alpha_treatment: Option<AlphaTreatment>,
+        y_axis_treatment: YAxisTreatment,
+        pixel_format: Option<PixelFormat>,
+        data: TruncatedDebug<GenericSharedMemory>,
+    },
+    TexSubImage3DPBO {
+        target: u32,
+        level: u32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        size: Size2D<u32>,
+        depth: u32,
+        format: TexFormat,
+        effective_data_type: u32,
+        unpacking_alignment: u32,
+        unpack_layout: UnpackLayout,
+        offset: i64,
+    },
     CompressedTexImage2D {
         target: u32,
         level: u32,
@@ -1189,9 +1232,13 @@ impl TexFormat {
                 TexFormat::DepthStencil |
                 TexFormat::Alpha |
                 TexFormat::Red |
+                TexFormat::RedInteger |
                 TexFormat::RG |
+                TexFormat::RGInteger |
                 TexFormat::RGB |
+                TexFormat::RGBInteger |
                 TexFormat::RGBA |
+                TexFormat::RGBAInteger |
                 TexFormat::Luminance |
                 TexFormat::LuminanceAlpha
         )
@@ -1579,6 +1626,16 @@ impl TexDataType {
             _ => WebGLVersion::WebGL2,
         }
     }
+}
+
+/// WebGL 2 `UNPACK_*` pixel store state that selects a block of client memory.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct UnpackLayout {
+    pub row_length: u32,
+    pub image_height: u32,
+    pub skip_pixels: u32,
+    pub skip_rows: u32,
+    pub skip_images: u32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]

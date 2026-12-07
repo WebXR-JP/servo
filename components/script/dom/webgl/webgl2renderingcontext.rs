@@ -20,7 +20,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::{self, GenericSharedMemory};
 use servo_canvas_traits::webgl::WebGLError::*;
 use servo_canvas_traits::webgl::{
-    AlphaTreatment, GLContextAttributes, InternalFormatParameter, TexDataType, TexFormat,
+    GLContextAttributes, InternalFormatParameter, TexDataType, TexFormat, UnpackLayout,
     WebGLCommand, WebGLContextId, WebGLResult, WebGLVersion, YAxisTreatment, webgl_channel,
 };
 use servo_config::pref;
@@ -53,9 +53,11 @@ use crate::dom::promise::Promise;
 use crate::dom::webgl::validations::WebGLValidator;
 use crate::dom::webgl::validations::tex_image_2d::{
     TexImage2DValidator, TexImage2DValidatorResult, TexStorageValidator, TexStorageValidatorResult,
+    TexSubImage2DValidator, TexSubImage2DValidatorResult,
 };
 use crate::dom::webgl::validations::tex_image_3d::{
-    TexImage3DValidator, TexImage3DValidatorResult,
+    TexImage3DValidator, TexImage3DValidatorResult, TexSubImage3DValidator,
+    TexSubImage3DValidatorResult,
 };
 use crate::dom::webgl::vertexarrayobject::VertexAttribPointerKind;
 use crate::dom::webgl::webglactiveinfo::WebGLActiveInfo;
@@ -981,6 +983,32 @@ impl WebGL2RenderingContext {
         if let Some(fb) = self.base.bound_draw_framebuffer() {
             fb.invalidate_texture(texture);
         }
+    }
+
+    fn validate_pixel_unpack_buffer(&self, pbo_offset: i64) -> Option<DomRoot<WebGLBuffer>> {
+        let Some(pixel_unpack_buffer) = self.bound_pixel_unpack_buffer.get() else {
+            self.base.webgl_error(InvalidOperation);
+            return None;
+        };
+
+        if let Some(tf_buffer) = self.bound_transform_feedback_buffer.get() &&
+            pixel_unpack_buffer == tf_buffer
+        {
+            self.base.webgl_error(InvalidOperation);
+            return None;
+        }
+
+        if pbo_offset < 0 {
+            self.base.webgl_error(InvalidValue);
+            return None;
+        }
+
+        if self.base.has_unpack_flip_y_or_premultiply_alpha() {
+            self.base.webgl_error(InvalidOperation);
+            return None;
+        }
+
+        Some(pixel_unpack_buffer)
     }
 }
 
@@ -3243,7 +3271,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         let components_per_element = data_type.components_per_element();
         let components = format.components();
         // NOTE: width, height and depth are positive or zero due to validate()
-        let expected_byte_len = if height == 0 {
+        let expected_byte_len = if width == 0 || height == 0 || depth == 0 {
             0
         } else {
             // We need to be careful here to not count unpack
@@ -3290,10 +3318,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         // If UNPACK_FLIP_Y_WEBGL or UNPACK_PREMULTIPLY_ALPHA_WEBGL is set to true, texImage3D and texSubImage3D
         // generate an INVALID_OPERATION error if they upload data from a PIXEL_UNPACK_BUFFER or a non-null client
         // side ArrayBufferView.
-        if let (Some(AlphaTreatment::Premultiply), YAxisTreatment::Flipped) =
-            (alpha_treatment, y_axis_treatment) &&
-            src_data.is_some()
-        {
+        if self.base.has_unpack_flip_y_or_premultiply_alpha() && src_data.is_some() {
             self.base.webgl_error(InvalidOperation);
             return Ok(());
         }
@@ -3318,6 +3343,345 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             unpacking_alignment,
             tex_source,
         );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn TexSubImage3D(
+        &self,
+        _no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        type_: u32,
+        pbo_offset: i64,
+    ) -> Fallible<()> {
+        let Some(pixel_unpack_buffer) = self.validate_pixel_unpack_buffer(pbo_offset) else {
+            return Ok(());
+        };
+
+        let Ok(TexSubImage3DValidatorResult {
+            target,
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            width,
+            height,
+            depth,
+            format,
+            data_type,
+            ..
+        }) = TexSubImage3DValidator::new(
+            &self.base, target, level, xoffset, yoffset, zoffset, width, height, depth, format,
+            type_,
+        )
+        .validate()
+        else {
+            return Ok(());
+        };
+
+        if data_type == TexDataType::Float32UnsignedInt248Rev {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(metrics) = self.base.compute_unpack_metrics(
+            width,
+            height,
+            Some(depth),
+            bytes_per_pixel(format, data_type),
+        ) else {
+            return Ok(());
+        };
+
+        if (pbo_offset as usize)
+            .checked_add(metrics.required_bytes)
+            .is_none_or(|end| end > pixel_unpack_buffer.capacity())
+        {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let effective_data_type = self
+            .base
+            .extension_manager()
+            .effective_type(data_type.as_gl_constant());
+        let unpacking_alignment = self.base.texture_unpacking_alignment();
+        let unpack_layout = self.base.texture_unpack_layout();
+
+        // NVIDIA Linux drivers reject PBO uploads whose buffer ends right after the
+        // unpadded last row instead of padding all `depth` images to `image_stride`.
+        let needs_tail_split = width > 0 &&
+            height > 0 &&
+            depth > 0 &&
+            (pbo_offset as usize)
+                .checked_add(metrics.start_offset)
+                .and_then(|s| s.checked_add((depth as usize).checked_mul(metrics.image_stride)?))
+                .is_none_or(|end| end > pixel_unpack_buffer.capacity());
+
+        if !needs_tail_split {
+            self.base.send_command(WebGLCommand::TexSubImage3DPBO {
+                target: target.as_gl_constant(),
+                level,
+                xoffset,
+                yoffset,
+                zoffset,
+                size: Size2D::new(width, height),
+                depth,
+                format,
+                effective_data_type,
+                unpacking_alignment,
+                unpack_layout,
+                offset: pbo_offset,
+            });
+        } else {
+            if depth > 1 {
+                self.base.send_command(WebGLCommand::TexSubImage3DPBO {
+                    target: target.as_gl_constant(),
+                    level,
+                    xoffset,
+                    yoffset,
+                    zoffset,
+                    size: Size2D::new(width, height),
+                    depth: depth - 1,
+                    format,
+                    effective_data_type,
+                    unpacking_alignment,
+                    unpack_layout,
+                    offset: pbo_offset,
+                });
+            }
+            let last_slice_start =
+                metrics.start_offset + (depth as usize - 1) * metrics.image_stride;
+            let last_z = zoffset + (depth - 1) as i32;
+            if height > 1 {
+                self.base.send_command(WebGLCommand::TexSubImage3DPBO {
+                    target: target.as_gl_constant(),
+                    level,
+                    xoffset,
+                    yoffset,
+                    zoffset: last_z,
+                    size: Size2D::new(width, height - 1),
+                    depth: 1,
+                    format,
+                    effective_data_type,
+                    unpacking_alignment,
+                    unpack_layout: UnpackLayout {
+                        row_length: unpack_layout.row_length,
+                        ..Default::default()
+                    },
+                    offset: (pbo_offset as usize + last_slice_start) as i64,
+                });
+            }
+            let last_row_offset =
+                last_slice_start + (height as usize - 1) * metrics.row_stride;
+            self.base.send_command(WebGLCommand::TexSubImage3DPBO {
+                target: target.as_gl_constant(),
+                level,
+                xoffset,
+                yoffset: yoffset + (height - 1) as i32,
+                zoffset: last_z,
+                size: Size2D::new(width, 1),
+                depth: 1,
+                format,
+                effective_data_type,
+                unpacking_alignment: 1,
+                unpack_layout: UnpackLayout::default(),
+                offset: (pbo_offset as usize + last_row_offset) as i64,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn TexSubImage3D_(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        type_: u32,
+        source: TexImageSource,
+    ) -> Fallible<()> {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(TexSubImage3DValidatorResult {
+            target,
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            width,
+            height,
+            depth,
+            format,
+            data_type,
+            ..
+        }) = TexSubImage3DValidator::new(
+            &self.base, target, level, xoffset, yoffset, zoffset, width, height, depth, format,
+            type_,
+        )
+        .validate()
+        else {
+            return Ok(());
+        };
+
+        let pixels = match self.base.get_image_pixels(no_gc, source)? {
+            Some(pixels) => pixels,
+            None => return Ok(()),
+        };
+
+        if pixels.pixel_format().is_some() &&
+            !format.image_transfer_data_types().contains(&data_type)
+        {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Some(pixels) = pixels.sub_volume(
+            self.base.texture_unpack_layout(),
+            Size2D::new(width, height),
+            depth,
+        ) else {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        };
+
+        let effective_data_type = self
+            .base
+            .extension_manager()
+            .effective_type(data_type.as_gl_constant());
+
+        self.base.send_command(WebGLCommand::TexSubImage3D {
+            target: target.as_gl_constant(),
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            size: pixels.size(),
+            depth,
+            format,
+            data_type,
+            effective_data_type,
+            unpacking_alignment: 1,
+            alpha_treatment: pixels.alpha_treatment(),
+            y_axis_treatment: pixels.y_axis_treatment(),
+            pixel_format: pixels.pixel_format(),
+            data: pixels.into_shared_memory().into(),
+        });
+
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn TexSubImage3D__(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        type_: u32,
+        src_data: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        src_offset: u32,
+    ) -> Fallible<()> {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(TexSubImage3DValidatorResult {
+            target,
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            width,
+            height,
+            depth,
+            format,
+            data_type,
+            ..
+        }) = TexSubImage3DValidator::new(
+            &self.base, target, level, xoffset, yoffset, zoffset, width, height, depth, format,
+            type_,
+        )
+        .validate()
+        else {
+            return Ok(());
+        };
+
+        let Some(ref data) = *src_data else {
+            self.base.webgl_error(InvalidValue);
+            return Ok(());
+        };
+
+        if self.base.has_unpack_flip_y_or_premultiply_alpha() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(buff) = self.base.extract_tex_array_data(
+            no_gc,
+            data,
+            src_offset,
+            width,
+            height,
+            Some(depth),
+            format,
+            data_type,
+        ) else {
+            return Ok(());
+        };
+
+        let effective_data_type = self
+            .base
+            .extension_manager()
+            .effective_type(data_type.as_gl_constant());
+
+        self.base.send_command(WebGLCommand::TexSubImage3D {
+            target: target.as_gl_constant(),
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            size: Size2D::new(width, height),
+            depth,
+            format,
+            data_type,
+            effective_data_type,
+            unpacking_alignment: self.base.texture_unpacking_alignment(),
+            alpha_treatment: None,
+            y_axis_treatment: YAxisTreatment::AsIs,
+            pixel_format: None,
+            data: buff.into(),
+        });
+
         Ok(())
     }
 
@@ -3666,6 +4030,11 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         data_type: u32,
         pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
     ) -> Fallible<()> {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
         self.base.TexSubImage2D(
             no_gc, target, level, xoffset, yoffset, width, height, format, data_type, pixels,
         )
@@ -3683,9 +4052,230 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         data_type: u32,
         source: TexImageSource,
     ) -> ErrorResult {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
         self.base.TexSubImage2D_(
             no_gc, target, level, xoffset, yoffset, format, data_type, source,
         )
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn TexSubImage2D__(
+        &self,
+        _no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        type_: u32,
+        pbo_offset: i64,
+    ) -> Fallible<()> {
+        let Some(pixel_unpack_buffer) = self.validate_pixel_unpack_buffer(pbo_offset) else {
+            return Ok(());
+        };
+
+        let Ok(TexSubImage2DValidatorResult {
+            target,
+            level,
+            xoffset,
+            yoffset,
+            width,
+            height,
+            format,
+            data_type,
+            ..
+        }) = TexSubImage2DValidator::new(
+            &self.base, target, level, xoffset, yoffset, width, height, format, type_,
+        )
+        .validate()
+        else {
+            return Ok(());
+        };
+
+        if data_type == TexDataType::Float32UnsignedInt248Rev {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(metrics) = self.base.compute_unpack_metrics(
+            width,
+            height,
+            None,
+            bytes_per_pixel(format, data_type),
+        ) else {
+            return Ok(());
+        };
+
+        if (pbo_offset as usize)
+            .checked_add(metrics.required_bytes)
+            .is_none_or(|end| end > pixel_unpack_buffer.capacity())
+        {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let effective_data_type = self
+            .base
+            .extension_manager()
+            .effective_type(data_type.as_gl_constant());
+        let unpacking_alignment = self.base.texture_unpacking_alignment();
+        let unpack_layout = UnpackLayout {
+            image_height: 0,
+            skip_images: 0,
+            ..self.base.texture_unpack_layout()
+        };
+
+        // NVIDIA Linux drivers reject PBO uploads whose buffer ends right after the
+        // unpadded last row instead of padding all `height` rows to `row_stride`.
+        let needs_tail_split = width > 0 &&
+            height > 0 &&
+            (pbo_offset as usize)
+                .checked_add(metrics.start_offset)
+                .and_then(|s| s.checked_add((height as usize).checked_mul(metrics.row_stride)?))
+                .is_none_or(|end| end > pixel_unpack_buffer.capacity());
+
+        if !needs_tail_split {
+            self.base.send_command(WebGLCommand::TexSubImage2DPBO {
+                target: target.as_gl_constant(),
+                level,
+                xoffset,
+                yoffset,
+                size: Size2D::new(width, height),
+                format,
+                effective_data_type,
+                unpacking_alignment,
+                unpack_layout,
+                offset: pbo_offset,
+            });
+        } else {
+            if height > 1 {
+                self.base.send_command(WebGLCommand::TexSubImage2DPBO {
+                    target: target.as_gl_constant(),
+                    level,
+                    xoffset,
+                    yoffset,
+                    size: Size2D::new(width, height - 1),
+                    format,
+                    effective_data_type,
+                    unpacking_alignment,
+                    unpack_layout,
+                    offset: pbo_offset,
+                });
+            }
+            let last_row_offset =
+                metrics.start_offset + (height as usize - 1) * metrics.row_stride;
+            self.base.send_command(WebGLCommand::TexSubImage2DPBO {
+                target: target.as_gl_constant(),
+                level,
+                xoffset,
+                yoffset: yoffset + (height - 1) as i32,
+                size: Size2D::new(width, 1),
+                format,
+                effective_data_type,
+                unpacking_alignment: 1,
+                unpack_layout: UnpackLayout::default(),
+                offset: (pbo_offset as usize + last_row_offset) as i64,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn TexSubImage2D___(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        type_: u32,
+        source: TexImageSource,
+    ) -> Fallible<()> {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(TexSubImage2DValidatorResult {
+            target,
+            level,
+            xoffset,
+            yoffset,
+            width,
+            height,
+            format,
+            data_type,
+            ..
+        }) = TexSubImage2DValidator::new(
+            &self.base, target, level, xoffset, yoffset, width, height, format, type_,
+        )
+        .validate()
+        else {
+            return Ok(());
+        };
+
+        let pixels = match self.base.get_image_pixels(no_gc, source)? {
+            Some(pixels) => pixels,
+            None => return Ok(()),
+        };
+
+        let layout = self.base.texture_unpack_layout();
+        let origin = Point2D::new(layout.skip_pixels, layout.skip_rows);
+        let Some(pixels) = pixels.sub_rect(origin, Size2D::new(width, height)) else {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        };
+
+        self.base.tex_sub_image_2d(
+            target, level, xoffset, yoffset, format, data_type, 1, pixels,
+        );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn TexSubImage2D____(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        type_: u32,
+        src_data: CustomAutoRooterGuard<ArrayBufferView>,
+        src_offset: u32,
+    ) -> Fallible<()> {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+
+        let Ok(validated) = TexSubImage2DValidator::new(
+            &self.base, target, level, xoffset, yoffset, width, height, format, type_,
+        )
+        .validate()
+        else {
+            return Ok(());
+        };
+
+        self.base
+            .tex_sub_image_2d_array(no_gc, validated, Some(&*src_data), src_offset);
+        Ok(())
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>

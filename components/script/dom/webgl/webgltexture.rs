@@ -298,11 +298,13 @@ impl WebGLTexture {
         self.upcast()
             .send_command(WebGLCommand::GenerateMipmap(target));
 
-        if self.base_mipmap_level + base_image_info.get_max_mimap_levels() == 0 {
+        let is_3d = target == constants::TEXTURE_3D;
+        let max_levels = base_image_info.get_max_mimap_levels(is_3d);
+        if self.base_mipmap_level + max_levels == 0 {
             return Err(WebGLError::InvalidOperation);
         }
 
-        let last_level = self.base_mipmap_level + base_image_info.get_max_mimap_levels() - 1;
+        let last_level = self.base_mipmap_level + max_levels - 1;
         self.populate_mip_chain(self.base_mipmap_level, last_level)
     }
 
@@ -469,23 +471,28 @@ impl WebGLTexture {
 
         let mut ref_width = base_image_info.width;
         let mut ref_height = base_image_info.height;
+        let mut ref_depth = base_image_info.depth;
 
-        if ref_width == 0 || ref_height == 0 {
+        if ref_width == 0 || ref_height == 0 || ref_depth == 0 {
             return Err(WebGLError::InvalidOperation);
         }
 
-        for level in (first_level + 1)..last_level {
-            if ref_width == 1 && ref_height == 1 {
+        let is_3d = self.target.get() == Some(constants::TEXTURE_3D);
+        for level in (first_level + 1)..=last_level {
+            if ref_width == 1 && ref_height == 1 && (!is_3d || ref_depth == 1) {
                 break;
             }
 
             ref_width = cmp::max(1, ref_width / 2);
             ref_height = cmp::max(1, ref_height / 2);
+            if is_3d {
+                ref_depth = cmp::max(1, ref_depth / 2);
+            }
 
             let image_info = ImageInfo {
                 width: ref_width,
                 height: ref_height,
-                depth: 0,
+                depth: ref_depth,
                 internal_format: base_image_info.internal_format,
                 data_type: base_image_info.data_type,
             };
@@ -631,7 +638,9 @@ impl WebGLTexture {
 
             width = cmp::max(1, width / 2);
             height = cmp::max(1, height / 2);
-            depth = cmp::max(1, depth / 2);
+            if target == TexImageTarget::Texture3D {
+                depth = cmp::max(1, depth / 2);
+            }
         }
 
         self.immutable_levels.set(Some(levels));
@@ -666,6 +675,10 @@ impl ImageInfo {
         self.height
     }
 
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
     pub(crate) fn internal_format(&self) -> TexFormat {
         self.internal_format
     }
@@ -680,8 +693,12 @@ impl ImageInfo {
             self.depth.is_power_of_two()
     }
 
-    fn get_max_mimap_levels(&self) -> u32 {
-        let largest = cmp::max(cmp::max(self.width, self.height), self.depth);
+    fn get_max_mimap_levels(&self, is_3d: bool) -> u32 {
+        let largest = if is_3d {
+            cmp::max(cmp::max(self.width, self.height), self.depth)
+        } else {
+            cmp::max(self.width, self.height)
+        };
         if largest == 0 {
             return 0;
         }

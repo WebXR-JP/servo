@@ -8,7 +8,10 @@ use servo_canvas_traits::webgl::WebGLError::*;
 use servo_canvas_traits::webgl::{TexDataType, TexFormat};
 
 use super::WebGLValidator;
-use super::tex_image_2d::{TexImageValidationError, bound_texture, validate_internal_format};
+use super::tex_image_2d::{
+    TexImageValidationError, bound_texture, validate_internal_format,
+    validate_sub_image_compatibility, validate_tex_format_and_type,
+};
 use super::types::TexImageTarget;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
@@ -281,6 +284,152 @@ impl WebGLValidator for TexImage3DValidator<'_> {
             texture,
             target,
             internal_format,
+            format,
+            data_type,
+        })
+    }
+}
+
+pub(crate) struct TexSubImage3DValidator<'a> {
+    context: &'a WebGLRenderingContext,
+    target: u32,
+    level: i32,
+    xoffset: i32,
+    yoffset: i32,
+    zoffset: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    format: u32,
+    data_type: u32,
+}
+
+impl<'a> TexSubImage3DValidator<'a> {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        context: &'a WebGLRenderingContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        data_type: u32,
+    ) -> Self {
+        Self {
+            context,
+            target,
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            width,
+            height,
+            depth,
+            format,
+            data_type,
+        }
+    }
+}
+
+pub(crate) struct TexSubImage3DValidatorResult {
+    pub(crate) target: TexImageTarget,
+    pub(crate) level: u32,
+    pub(crate) xoffset: i32,
+    pub(crate) yoffset: i32,
+    pub(crate) zoffset: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) format: TexFormat,
+    pub(crate) data_type: TexDataType,
+}
+
+impl WebGLValidator for TexSubImage3DValidator<'_> {
+    type ValidatedOutput = TexSubImage3DValidatorResult;
+    type Error = TexImageValidationError;
+
+    fn validate(self) -> Result<Self::ValidatedOutput, TexImageValidationError> {
+        let target = match TexImageTarget::from_gl_constant(self.target) {
+            Some(target) if target.dimensions() == 3 => target,
+            _ => {
+                self.context.webgl_error(InvalidEnum);
+                return Err(TexImageValidationError::InvalidTextureTarget(self.target));
+            },
+        };
+
+        let (format, data_type) =
+            validate_tex_format_and_type(self.context, self.format, self.data_type)?;
+
+        if self.level < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::NegativeLevel);
+        }
+        if self.xoffset < 0 || self.yoffset < 0 || self.zoffset < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidOffsets);
+        }
+        if self.width < 0 || self.height < 0 || self.depth < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::NegativeDimension);
+        }
+
+        let level = self.level as u32;
+        let width = self.width as u32;
+        let height = self.height as u32;
+        let depth = self.depth as u32;
+
+        let limits = self.context.limits();
+        let max_size = match target {
+            TexImageTarget::Texture2DArray => limits.max_tex_size,
+            _ => limits.max_3d_tex_size,
+        };
+        if max_size == 0 || level > max_size.ilog2() {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::LevelTooHigh);
+        }
+
+        let texture = bound_texture(self.context, target)?;
+        let Some(image_info) = texture.image_info_for_target(&target, level) else {
+            self.context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::MissingBaseTexture);
+        };
+
+        if target == TexImageTarget::Texture3D &&
+            (format == TexFormat::DepthComponent || format == TexFormat::DepthStencil)
+        {
+            self.context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::InvalidTypeForFormat);
+        }
+
+        validate_sub_image_compatibility(self.context, &image_info, format, data_type)?;
+
+        if (self.xoffset as u32)
+            .checked_add(width)
+            .is_none_or(|end| end > image_info.width()) ||
+            (self.yoffset as u32)
+                .checked_add(height)
+                .is_none_or(|end| end > image_info.height()) ||
+            (self.zoffset as u32)
+                .checked_add(depth)
+                .is_none_or(|end| end > image_info.depth())
+        {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidOffsets);
+        }
+
+        Ok(TexSubImage3DValidatorResult {
+            target,
+            level,
+            xoffset: self.xoffset,
+            yoffset: self.yoffset,
+            zoffset: self.zoffset,
+            width,
+            height,
+            depth,
             format,
             data_type,
         })

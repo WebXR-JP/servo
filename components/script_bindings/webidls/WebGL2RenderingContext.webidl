@@ -331,18 +331,18 @@ interface mixin WebGL2RenderingContextBase
   //                GLsizei depth, GLint border, GLenum format, GLenum type, [AllowShared] ArrayBufferView srcData,
   //                GLuint srcOffset);
 
-  //[Throws]
-  //void texSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
-  //                   GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
-  //                   GLintptr pboOffset);
-  //[Throws]
-  //void texSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
-  //                   GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
-  //                   TexImageSource source); // May throw DOMException
-  //[Throws]
-  //void texSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
-  //                   GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
-  //                   [AllowShared] ArrayBufferView? srcData, optional GLuint srcOffset = 0);
+  [Throws]
+  undefined texSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                     GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                     GLintptr pboOffset);
+  [Throws]
+  undefined texSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                     GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                     TexImageSource source); // May throw DOMException
+  [Throws]
+  undefined texSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                     GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                     /*[AllowShared]*/ ArrayBufferView? srcData, optional GLuint srcOffset = 0);
 
   //void copyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
   //                       GLint x, GLint y, GLsizei width, GLsizei height);
@@ -518,17 +518,17 @@ interface mixin WebGL2RenderingContextOverloads
                   GLint border, GLenum format, GLenum type, /*[AllowShared]*/ ArrayBufferView srcData,
                   GLuint srcOffset);
 
-  //[Throws]
-  //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
-  //                   GLsizei height, GLenum format, GLenum type, GLintptr pboOffset);
-  //[Throws]
-  //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
-  //                   GLsizei height, GLenum format, GLenum type,
-  //                   TexImageSource source); // May throw DOMException
-  //[Throws]
-  //void texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
-  //                   GLsizei height, GLenum format, GLenum type, /*[AllowShared]*/ ArrayBufferView srcData,
-  //                   GLuint srcOffset);
+  [Throws]
+  undefined texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                     GLsizei height, GLenum format, GLenum type, GLintptr pboOffset);
+  [Throws]
+  undefined texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                     GLsizei height, GLenum format, GLenum type,
+                     TexImageSource source); // May throw DOMException
+  [Throws]
+  undefined texSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                     GLsizei height, GLenum format, GLenum type, /*[AllowShared]*/ ArrayBufferView srcData,
+                     GLuint srcOffset);
 
   //void compressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
   //                          GLsizei height, GLint border, GLsizei imageSize, GLintptr offset);

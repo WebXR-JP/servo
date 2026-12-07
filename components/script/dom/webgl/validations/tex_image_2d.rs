@@ -126,6 +126,90 @@ pub(crate) fn validate_internal_format(
     }
 }
 
+/// Parses and validates an unsized texture `format` and `data_type` for `texSubImage*`.
+/// Generates `INVALID_ENUM` on invalid, disabled, sized, or version-unsupported values.
+pub(crate) fn validate_tex_format_and_type(
+    context: &WebGLRenderingContext,
+    format: u32,
+    data_type: u32,
+) -> Result<(TexFormat, TexDataType), TexImageValidationError> {
+    if !context.extension_manager().is_tex_type_enabled(data_type) {
+        context.webgl_error(InvalidEnum);
+        return Err(TexImageValidationError::InvalidDataType);
+    }
+
+    let version = context.webgl_version();
+    let data_type = match TexDataType::from_webgl_constant(data_type, version) {
+        Some(data_type) if data_type.required_webgl_version() <= version => data_type,
+        _ => {
+            context.webgl_error(InvalidEnum);
+            return Err(TexImageValidationError::InvalidDataType);
+        },
+    };
+
+    let format = match TexFormat::from_gl_constant(format) {
+        Some(format)
+            if format.required_webgl_version() <= version &&
+                !format.is_sized() &&
+                !format.is_compressed() =>
+        {
+            format
+        },
+        _ => {
+            context.webgl_error(InvalidEnum);
+            return Err(TexImageValidationError::InvalidTextureFormat);
+        },
+    };
+
+    Ok((format, data_type))
+}
+
+/// Validates that `(format, data_type)` is compatible with an existing texture level's `image_info`.
+/// Generates `INVALID_OPERATION` on mismatch or compressed textures.
+pub(crate) fn validate_sub_image_compatibility(
+    context: &WebGLRenderingContext,
+    image_info: &ImageInfo,
+    format: TexFormat,
+    data_type: TexDataType,
+) -> Result<(), TexImageValidationError> {
+    let internal_format = image_info.internal_format();
+    if internal_format.is_compressed() {
+        context.webgl_error(InvalidOperation);
+        return Err(TexImageValidationError::TextureFormatMismatch);
+    }
+
+    if format != internal_format.to_unsized() {
+        context.webgl_error(InvalidOperation);
+        return Err(TexImageValidationError::TextureFormatMismatch);
+    }
+
+    let type_compatible = if internal_format.is_sized() {
+        internal_format.compatible_data_types().contains(&data_type)
+    } else {
+        image_info.data_type() == Some(data_type)
+    };
+    if !type_compatible {
+        context.webgl_error(InvalidOperation);
+        return Err(TexImageValidationError::InvalidTypeForFormat);
+    }
+
+    match data_type {
+        TexDataType::UnsignedShort4444 | TexDataType::UnsignedShort5551
+            if format != TexFormat::RGBA =>
+        {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::InvalidTypeForFormat);
+        },
+        TexDataType::UnsignedShort565 if format != TexFormat::RGB => {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::InvalidTypeForFormat);
+        },
+        _ => {},
+    }
+
+    Ok(())
+}
+
 pub(crate) struct CommonTexImage2DValidator<'a> {
     context: &'a WebGLRenderingContext,
     target: u32,
@@ -405,6 +489,132 @@ impl WebGLValidator for TexImage2DValidator<'_> {
             texture,
             target,
             internal_format,
+            format,
+            data_type,
+        })
+    }
+}
+
+pub(crate) struct TexSubImage2DValidator<'a> {
+    context: &'a WebGLRenderingContext,
+    target: u32,
+    level: i32,
+    xoffset: i32,
+    yoffset: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    data_type: u32,
+}
+
+impl<'a> TexSubImage2DValidator<'a> {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        context: &'a WebGLRenderingContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+    ) -> Self {
+        Self {
+            context,
+            target,
+            level,
+            xoffset,
+            yoffset,
+            width,
+            height,
+            format,
+            data_type,
+        }
+    }
+}
+
+pub(crate) struct TexSubImage2DValidatorResult {
+    pub(crate) target: TexImageTarget,
+    pub(crate) level: u32,
+    pub(crate) xoffset: i32,
+    pub(crate) yoffset: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: TexFormat,
+    pub(crate) data_type: TexDataType,
+}
+
+impl WebGLValidator for TexSubImage2DValidator<'_> {
+    type ValidatedOutput = TexSubImage2DValidatorResult;
+    type Error = TexImageValidationError;
+
+    fn validate(self) -> Result<Self::ValidatedOutput, TexImageValidationError> {
+        let target = match TexImageTarget::from_gl_constant(self.target) {
+            Some(target) if target.dimensions() == 2 => target,
+            _ => {
+                self.context.webgl_error(InvalidEnum);
+                return Err(TexImageValidationError::InvalidTextureTarget(self.target));
+            },
+        };
+
+        let (format, data_type) =
+            validate_tex_format_and_type(self.context, self.format, self.data_type)?;
+
+        if self.level < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::NegativeLevel);
+        }
+        if self.xoffset < 0 || self.yoffset < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidOffsets);
+        }
+        if self.width < 0 || self.height < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::NegativeDimension);
+        }
+
+        let level = self.level as u32;
+        let width = self.width as u32;
+        let height = self.height as u32;
+
+        let limits = self.context.limits();
+        let max_size = if target.is_cubic() {
+            limits.max_cube_map_tex_size
+        } else {
+            limits.max_tex_size
+        };
+        if max_size == 0 || level > max_size.ilog2() {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::LevelTooHigh);
+        }
+
+        let texture = bound_texture(self.context, target)?;
+        let Some(image_info) = texture.image_info_for_target(&target, level) else {
+            self.context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::MissingBaseTexture);
+        };
+
+        validate_sub_image_compatibility(self.context, &image_info, format, data_type)?;
+
+        if (self.xoffset as u32)
+            .checked_add(width)
+            .is_none_or(|end| end > image_info.width()) ||
+            (self.yoffset as u32)
+                .checked_add(height)
+                .is_none_or(|end| end > image_info.height())
+        {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidOffsets);
+        }
+
+        Ok(TexSubImage2DValidatorResult {
+            target,
+            level,
+            xoffset: self.xoffset,
+            yoffset: self.yoffset,
+            width,
+            height,
             format,
             data_type,
         })

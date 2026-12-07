@@ -31,9 +31,10 @@ use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::webgl::WebGLError::*;
 use servo_canvas_traits::webgl::{
     AlphaTreatment, GLContextAttributes, GLLimits, GlType, Parameter, ParameterString,
-    SizedDataType, TexDataType, TexFormat, TexParameter, WebGLCommand, WebGLCommandBacktrace,
-    WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg, WebGLMsgSender,
-    WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment, webgl_channel,
+    SizedDataType, TexDataType, TexFormat, TexParameter, UnpackLayout, WebGLCommand,
+    WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
+    WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment,
+    webgl_channel,
 };
 use servo_config::pref;
 use webrender_api::ImageKey;
@@ -74,6 +75,7 @@ use crate::dom::webgl::validations::tex_image_2d::{
     CommonCompressedTexImage2DValidatorResult, CommonTexImage2DValidator,
     CommonTexImage2DValidatorResult, CompressedTexImage2DValidator,
     CompressedTexSubImage2DValidator, TexImage2DValidator, TexImage2DValidatorResult,
+    TexSubImage2DValidator, TexSubImage2DValidatorResult,
 };
 use crate::dom::webgl::validations::types::TexImageTarget;
 use crate::dom::webgl::vertexarrayobject::{VertexAttribData, VertexAttribPointerKind};
@@ -151,14 +153,12 @@ bitflags! {
     }
 }
 
-/// WebGL 2 `UNPACK_*` pixel store state that selects a block of client memory.
-#[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf, PartialEq)]
-pub(crate) struct UnpackLayout {
-    pub(crate) row_length: u32,
-    pub(crate) image_height: u32,
-    pub(crate) skip_pixels: u32,
-    pub(crate) skip_rows: u32,
-    pub(crate) skip_images: u32,
+/// Byte layout metrics for a `width` x `height` x `depth` pixel unpack region.
+pub(crate) struct UnpackMetrics {
+    pub(crate) required_bytes: usize,
+    pub(crate) start_offset: usize,
+    pub(crate) row_stride: usize,
+    pub(crate) image_stride: usize,
 }
 
 #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf)]
@@ -204,6 +204,7 @@ pub(crate) struct WebGLRenderingContext {
     texture_unpacking_settings: Cell<TextureUnpacking>,
     // TODO(nox): Should be Cell<u8>.
     texture_unpacking_alignment: Cell<u32>,
+    #[no_trace]
     texture_unpack_layout: Cell<UnpackLayout>,
     bound_draw_framebuffer: MutNullableDom<WebGLFramebuffer>,
     // TODO(mmatyas): This was introduced in WebGL2, but listed here because it's used by
@@ -396,6 +397,173 @@ impl WebGLRenderingContext {
 
     pub(crate) fn set_texture_unpack_layout(&self, layout: UnpackLayout) {
         self.texture_unpack_layout.set(layout);
+    }
+
+    pub(crate) fn has_unpack_flip_y_or_premultiply_alpha(&self) -> bool {
+        self.texture_unpacking_settings
+            .get()
+            .intersects(TextureUnpacking::FLIP_Y_AXIS | TextureUnpacking::PREMULTIPLY_ALPHA)
+    }
+
+    pub(crate) fn validate_tex_array_buffer_type(
+        &self,
+        data_type: TexDataType,
+        buffer: &ArrayBufferView,
+    ) -> Result<(), ()> {
+        let matches = Some(data_type.sized_data_type()) ==
+            array_buffer_type_to_sized_type(buffer.get_array_type()) &&
+            data_type.required_webgl_version() <= self.webgl_version();
+        if !matches {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Computes the unpack metrics for a `width` x `height` x `depth` upload under the current
+    /// unpack alignment and layout. Generates `INVALID_OPERATION` when pixel store constraints
+    /// fail or sizes overflow.
+    pub(crate) fn compute_unpack_metrics(
+        &self,
+        width: u32,
+        height: u32,
+        depth: Option<u32>,
+        cpp: u32,
+    ) -> Result<UnpackMetrics, ()> {
+        let mut layout = self.texture_unpack_layout.get();
+        if depth.is_none() {
+            layout.image_height = 0;
+            layout.skip_images = 0;
+        }
+        // <https://registry.khronos.org/webgl/specs/latest/2.0/#PIXEL_STORE_PARAM_CONSTRAINTS>
+        let data_store_width = if layout.row_length > 0 {
+            layout.row_length
+        } else {
+            width
+        };
+        let data_store_height = if layout.image_height > 0 {
+            layout.image_height
+        } else {
+            height
+        };
+        if layout
+            .skip_pixels
+            .checked_add(width)
+            .is_none_or(|end| end > data_store_width) ||
+            (depth.is_some() &&
+                layout
+                    .skip_rows
+                    .checked_add(height)
+                    .is_none_or(|end| end > data_store_height))
+        {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        }
+        let depth = depth.unwrap_or(1);
+        if width == 0 || height == 0 || depth == 0 {
+            return Ok(UnpackMetrics {
+                required_bytes: 0,
+                start_offset: 0,
+                row_stride: 0,
+                image_stride: 0,
+            });
+        }
+
+        let alignment = self.texture_unpacking_alignment.get() as usize;
+        let align = |bytes: usize| bytes.div_ceil(alignment).checked_mul(alignment);
+        let (width, height, depth, cpp) = (
+            width as usize,
+            height as usize,
+            depth as usize,
+            cpp as usize,
+        );
+        let row_pixels = if layout.row_length > 0 {
+            layout.row_length as usize
+        } else {
+            width
+        };
+        let image_rows = if layout.image_height > 0 {
+            layout.image_height as usize
+        } else {
+            height
+        };
+        let metrics = (|| {
+            let row_bytes = width.checked_mul(cpp)?;
+            let src_stride = align(row_pixels.checked_mul(cpp)?)?;
+            let src_image = src_stride.checked_mul(image_rows)?;
+            let start = (layout.skip_images as usize)
+                .checked_mul(src_image)?
+                .checked_add((layout.skip_rows as usize).checked_mul(src_stride)?)?
+                .checked_add((layout.skip_pixels as usize).checked_mul(cpp)?)?;
+            let required_bytes = start
+                .checked_add((depth - 1).checked_mul(src_image)?)?
+                .checked_add((height - 1).checked_mul(src_stride)?)?
+                .checked_add(row_bytes)?;
+            Some(UnpackMetrics {
+                required_bytes,
+                start_offset: start,
+                row_stride: src_stride,
+                image_stride: src_image,
+            })
+        })();
+        metrics.ok_or_else(|| self.webgl_error(InvalidOperation))
+    }
+
+    pub(crate) fn compute_unpack_required_bytes(
+        &self,
+        width: u32,
+        height: u32,
+        depth: Option<u32>,
+        cpp: u32,
+    ) -> Result<usize, ()> {
+        self.compute_unpack_metrics(width, height, depth, cpp)
+            .map(|m| m.required_bytes)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn extract_tex_array_data(
+        &self,
+        no_gc: &NoGC,
+        src_data: &ArrayBufferView,
+        src_offset: u32,
+        width: u32,
+        height: u32,
+        depth: Option<u32>,
+        format: TexFormat,
+        data_type: TexDataType,
+    ) -> Result<GenericSharedMemory, ()> {
+        if data_type == TexDataType::Float32UnsignedInt248Rev {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        }
+
+        self.validate_tex_array_buffer_type(data_type, src_data)?;
+
+        let Some(src_elem_size) = src_data.get_array_type().byte_size() else {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        };
+        let Some(src_byte_offset) = (src_offset as usize).checked_mul(src_elem_size) else {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        };
+
+        let src_slice = src_data.as_slice_safe(no_gc).unwrap_or(&[]);
+        if src_byte_offset > src_slice.len() {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        }
+
+        let slice = &src_slice[src_byte_offset..];
+        let cpp = bytes_per_pixel(format, data_type);
+        let required = self.compute_unpack_required_bytes(width, height, depth, cpp)?;
+        if slice.len() < required {
+            self.webgl_error(InvalidOperation);
+            return Err(());
+        }
+
+        let block = self.unpack_block(slice, width, height, depth, cpp)?;
+        Ok(GenericSharedMemory::from_bytes(&block))
     }
 
     /// Copies a `width` x `height` x `depth` block of `cpp`-byte pixels out of `data` under the
@@ -1093,9 +1261,8 @@ impl WebGLRenderingContext {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tex_sub_image_2d(
+    pub(crate) fn tex_sub_image_2d(
         &self,
-        texture: DomRoot<WebGLTexture>,
         target: TexImageTarget,
         level: u32,
         xoffset: i32,
@@ -1105,37 +1272,6 @@ impl WebGLRenderingContext {
         unpacking_alignment: u32,
         pixels: TexPixels,
     ) {
-        // We have already validated level
-        let image_info = match texture.image_info_for_target(&target, level) {
-            Some(info) => info,
-            None => return self.webgl_error(InvalidOperation),
-        };
-
-        // GL_INVALID_VALUE is generated if:
-        //   - xoffset or yoffset is less than 0
-        //   - x offset plus the width is greater than the texture width
-        //   - y offset plus the height is greater than the texture height
-        if xoffset < 0 ||
-            (xoffset as u32 + pixels.size().width) > image_info.width() ||
-            yoffset < 0 ||
-            (yoffset as u32 + pixels.size().height) > image_info.height()
-        {
-            return self.webgl_error(InvalidValue);
-        }
-
-        // The unsized format must be compatible with the sized internal format
-        debug_assert!(!format.is_sized());
-        if format != image_info.internal_format().to_unsized() {
-            return self.webgl_error(InvalidOperation);
-        }
-
-        // See https://www.khronos.org/registry/webgl/specs/latest/2.0/#5.1.6
-        if self.webgl_version() == WebGLVersion::WebGL1 &&
-            data_type != image_info.data_type().unwrap()
-        {
-            return self.webgl_error(InvalidOperation);
-        }
-
         let effective_data_type = self
             .extension_manager
             .effective_type(data_type.as_gl_constant());
@@ -1166,6 +1302,51 @@ impl WebGLRenderingContext {
             pixel_format: pixels.pixel_format,
             data: pixels.data.into(),
         });
+    }
+
+    pub(crate) fn tex_sub_image_2d_array(
+        &self,
+        no_gc: &NoGC,
+        validated: TexSubImage2DValidatorResult,
+        pixels: Option<&ArrayBufferView>,
+        src_offset: u32,
+    ) {
+        let Some(data) = pixels else {
+            self.webgl_error(InvalidValue);
+            return;
+        };
+
+        let Ok(buff) = self.extract_tex_array_data(
+            no_gc,
+            data,
+            src_offset,
+            validated.width,
+            validated.height,
+            None,
+            validated.format,
+            validated.data_type,
+        ) else {
+            return;
+        };
+
+        let (alpha_treatment, y_axis_treatment) =
+            self.get_current_unpack_state(Alpha::NotPremultiplied);
+
+        self.tex_sub_image_2d(
+            validated.target,
+            validated.level,
+            validated.xoffset,
+            validated.yoffset,
+            validated.format,
+            validated.data_type,
+            self.texture_unpacking_alignment.get(),
+            TexPixels::from_array(
+                buff,
+                Size2D::new(validated.width, validated.height),
+                alpha_treatment,
+                y_axis_treatment,
+            ),
+        );
     }
 
     fn get_gl_extensions(&self) -> String {
@@ -5139,89 +5320,14 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         data_type: u32,
         pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
     ) -> ErrorResult {
-        let validator = TexImage2DValidator::new(
-            self, target, level, format, width, height, 0, format, data_type,
+        let validator = TexSubImage2DValidator::new(
+            self, target, level, xoffset, yoffset, width, height, format, data_type,
         );
-        let TexImage2DValidatorResult {
-            texture,
-            target,
-            width,
-            height,
-            level,
-            format,
-            data_type,
-            ..
-        } = match validator.validate() {
-            Ok(result) => result,
-            Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
+        let Ok(validated) = validator.validate() else {
+            return Ok(()); // NB: The validator sets the correct error for us.
         };
 
-        let unpacking_alignment = self.texture_unpacking_alignment.get();
-
-        let expected_byte_length = match self.validate_tex_image_2d_data(
-            width,
-            height,
-            format,
-            data_type,
-            unpacking_alignment,
-            pixels.as_ref(),
-        ) {
-            Ok(byte_length) => byte_length,
-            Err(()) => return Ok(()),
-        };
-
-        let data = handle_potential_webgl_error!(
-            self,
-            pixels
-                .as_ref()
-                .map(|p| p.as_slice_safe(no_gc).unwrap_or(&[]))
-                .ok_or(InvalidValue),
-            return Ok(())
-        );
-        let block = match self.unpack_block(
-            data,
-            width,
-            height,
-            None,
-            bytes_per_pixel(format, data_type),
-        ) {
-            Ok(block) => block,
-            Err(()) => return Ok(()),
-        };
-        let buff = GenericSharedMemory::from_bytes(&block);
-
-        // From the WebGL spec:
-        //
-        //     "If pixels is non-null but its size is less than what
-        //      is required by the specified width, height, format,
-        //      type, and pixel storage parameters, generates an
-        //      INVALID_OPERATION error."
-        if buff.len() < expected_byte_length as usize {
-            return {
-                self.webgl_error(InvalidOperation);
-                Ok(())
-            };
-        }
-
-        let (alpha_treatment, y_axis_treatment) =
-            self.get_current_unpack_state(Alpha::NotPremultiplied);
-
-        self.tex_sub_image_2d(
-            texture,
-            target,
-            level,
-            xoffset,
-            yoffset,
-            format,
-            data_type,
-            unpacking_alignment,
-            TexPixels::from_array(
-                buff,
-                Size2D::new(width, height),
-                alpha_treatment,
-                y_axis_treatment,
-            ),
-        );
+        self.tex_sub_image_2d_array(no_gc, validated, pixels.as_ref(), 0);
         Ok(())
     }
 
@@ -5242,21 +5348,22 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             None => return Ok(()),
         };
 
-        let validator = TexImage2DValidator::new(
+        let validator = TexSubImage2DValidator::new(
             self,
             target,
             level,
-            format,
+            xoffset,
+            yoffset,
             pixels.size().width as i32,
             pixels.size().height as i32,
-            0,
             format,
             data_type,
         );
-        let TexImage2DValidatorResult {
-            texture,
+        let TexSubImage2DValidatorResult {
             target,
             level,
+            xoffset,
+            yoffset,
             format,
             data_type,
             ..
@@ -5266,7 +5373,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         };
 
         self.tex_sub_image_2d(
-            texture, target, level, xoffset, yoffset, format, data_type, 1, pixels,
+            target, level, xoffset, yoffset, format, data_type, 1, pixels,
         );
         Ok(())
     }
@@ -5640,6 +5747,87 @@ impl TexPixels {
         Some(Self {
             data: GenericSharedMemory::from_vec(block),
             size,
+            ..self
+        })
+    }
+
+    /// Extracts a `size.width` x `size.height` x `depth` volume of slices from a 2D image under
+    /// `layout`, applying any `FLIP_Y` row reversal across the full source image so the returned
+    /// `TexPixels` always uses `YAxisTreatment::AsIs`.
+    pub(crate) fn sub_volume(
+        self,
+        layout: UnpackLayout,
+        size: Size2D<u32>,
+        depth: u32,
+    ) -> Option<Self> {
+        if layout.skip_pixels.checked_add(size.width)? > self.size.width {
+            return None;
+        }
+        if size.width == 0 || size.height == 0 || depth == 0 {
+            if layout.skip_rows > self.size.height {
+                return None;
+            }
+            return Some(Self {
+                data: GenericSharedMemory::from_bytes(&[]),
+                size,
+                y_axis_treatment: YAxisTreatment::AsIs,
+                ..self
+            });
+        }
+
+        let image_height = if layout.image_height > 0 {
+            layout.image_height
+        } else {
+            size.height
+        };
+        let last_slice_start = layout
+            .skip_images
+            .checked_add(depth - 1)?
+            .checked_mul(image_height)?;
+        let end_row = layout
+            .skip_rows
+            .checked_add(last_slice_start)?
+            .checked_add(size.height)?;
+        if end_row > self.size.height {
+            return None;
+        }
+
+        if depth == 1 &&
+            layout.skip_pixels == 0 &&
+            layout.skip_rows == 0 &&
+            layout.skip_images == 0 &&
+            size == self.size &&
+            self.y_axis_treatment == YAxisTreatment::AsIs
+        {
+            return Some(self);
+        }
+
+        let image_width = self.size.width as usize;
+        let pixel_count = image_width.checked_mul(self.size.height as usize)?;
+        let bytes_per_pixel = self.data.len().checked_div(pixel_count).unwrap_or_default();
+        let row_bytes = (size.width as usize).checked_mul(bytes_per_pixel)?;
+        let total_bytes = row_bytes
+            .checked_mul(size.height as usize)?
+            .checked_mul(depth as usize)?;
+        let mut block = Vec::with_capacity(total_bytes);
+
+        for z in 0..depth {
+            let slice_top = layout.skip_rows + (layout.skip_images + z) * image_height;
+            for r in 0..size.height {
+                let logical_y = slice_top + r;
+                let phys_y = match self.y_axis_treatment {
+                    YAxisTreatment::AsIs => logical_y,
+                    YAxisTreatment::Flipped => self.size.height - 1 - logical_y,
+                } as usize;
+                let start = (phys_y * image_width + layout.skip_pixels as usize) * bytes_per_pixel;
+                block.extend_from_slice(&self.data[start..start + row_bytes]);
+            }
+        }
+
+        Some(Self {
+            data: GenericSharedMemory::from_vec(block),
+            size,
+            y_axis_treatment: YAxisTreatment::AsIs,
             ..self
         })
     }
