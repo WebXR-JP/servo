@@ -48,28 +48,28 @@ const GL_RGBA8: u32 = 0x8058;
 /// `GL_SRGB8_ALPHA8`
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 
-type EGLDisplay = *mut c_void;
-type EGLContext = *mut c_void;
+pub(super) type EGLDisplay = *mut c_void;
+pub(super) type EGLContext = *mut c_void;
 type EGLSurface = *mut c_void;
 type EGLConfig = *mut c_void;
-type EGLImageKHR = *mut c_void;
+pub(super) type EGLImageKHR = *mut c_void;
 type EGLint = i32;
 type EGLBoolean = u32;
 
-const EGL_NONE: EGLint = 0x3038;
-const EGL_TRUE: EGLint = 1;
+pub(super) const EGL_NONE: EGLint = 0x3038;
+pub(super) const EGL_TRUE: EGLint = 1;
 const EGL_CONFIG_ID: EGLint = 0x3028;
 const EGL_DRAW: EGLint = 0x3059;
 const EGL_READ: EGLint = 0x305A;
-const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30B1;
-const EGL_IMAGE_PRESERVED_KHR: EGLint = 0x30D2;
-const EGL_NO_IMAGE_KHR: EGLImageKHR = ptr::null_mut();
+pub(super) const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30B1;
+pub(super) const EGL_IMAGE_PRESERVED_KHR: EGLint = 0x30D2;
+pub(super) const EGL_NO_IMAGE_KHR: EGLImageKHR = ptr::null_mut();
 
 /// 使う EGL 関数。libEGL は実行時に読み込み、プロセス終了まで保持する。
-struct EglFns {
-    get_proc_address: sys::platform::EglGetProcAddressMNDX,
-    get_current_display: unsafe extern "C" fn() -> EGLDisplay,
-    get_current_context: unsafe extern "C" fn() -> EGLContext,
+pub(super) struct EglFns {
+    pub(super) get_proc_address: sys::platform::EglGetProcAddressMNDX,
+    pub(super) get_current_display: unsafe extern "C" fn() -> EGLDisplay,
+    pub(super) get_current_context: unsafe extern "C" fn() -> EGLContext,
     get_current_surface: unsafe extern "C" fn(EGLint) -> EGLSurface,
     make_current:
         unsafe extern "C" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> EGLBoolean,
@@ -81,22 +81,22 @@ struct EglFns {
         EGLint,
         *mut EGLint,
     ) -> EGLBoolean,
-    get_error: unsafe extern "C" fn() -> EGLint,
-    create_image_khr: unsafe extern "C" fn(
+    pub(super) get_error: unsafe extern "C" fn() -> EGLint,
+    pub(super) create_image_khr: unsafe extern "C" fn(
         EGLDisplay,
         EGLContext,
         u32,
         *mut c_void,
         *const EGLint,
     ) -> EGLImageKHR,
-    destroy_image_khr: unsafe extern "C" fn(EGLDisplay, EGLImageKHR) -> EGLBoolean,
+    pub(super) destroy_image_khr: unsafe extern "C" fn(EGLDisplay, EGLImageKHR) -> EGLBoolean,
     image_target_texture_2d_oes: unsafe extern "C" fn(u32, *mut c_void),
 }
 
 unsafe impl Send for EglFns {}
 unsafe impl Sync for EglFns {}
 
-fn egl() -> Result<&'static EglFns, Error> {
+pub(super) fn egl() -> Result<&'static EglFns, Error> {
     static FNS: OnceLock<Result<EglFns, String>> = OnceLock::new();
     FNS.get_or_init(|| unsafe { load_egl() })
         .as_ref()
@@ -182,8 +182,8 @@ impl SavedCurrent {
     }
 }
 
-/// セッション用の GL コンテキスト。WebGL スレッドで作り、同じスレッドで破棄する。
-struct EglSession {
+/// セッション用の GL コンテキスト。WebGL スレッドまたは常駐ホストスレッドで作り、同じスレッドで破棄する。
+pub(super) struct EglSession {
     device: Rc<SurfmanDevice>,
     context: Option<SurfmanContext>,
     display: EGLDisplay,
@@ -191,6 +191,41 @@ struct EglSession {
     api: GLApi,
     /// セッション用の文脈で使う GL 関数。EGL では関数ポインタが文脈に依らない。
     gl: Rc<gl::Context>,
+}
+
+impl EglSession {
+    pub(super) fn display(&self) -> EGLDisplay {
+        self.display
+    }
+
+    pub(super) fn egl_context(&self) -> EGLContext {
+        self.egl_context
+    }
+
+    pub(super) fn api(&self) -> GLApi {
+        self.api
+    }
+
+    pub(super) fn gl(&self) -> &Rc<gl::Context> {
+        &self.gl
+    }
+
+    /// このセッション用 GL コンテキストを呼び出しスレッドで current にする。
+    pub(super) fn make_current(&self) -> Result<(), Error> {
+        let egl = egl()?;
+        // SAFETY: self.display と self.egl_context は create_session_context で
+        // 初期化済みであり、Drop までは有効。
+        let ok = unsafe {
+            (egl.make_current)(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, self.egl_context)
+        };
+        if ok == 0 {
+            let err = unsafe { (egl.get_error)() };
+            return Err(Error::BackendSpecific(format!(
+                "eglMakeCurrent(セッション文脈) 0x{err:x}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for EglSession {
@@ -203,7 +238,9 @@ impl Drop for EglSession {
             warn!("セッション用の GL コンテキストを破棄できない: {e:?}");
         }
         if let Some((egl, saved)) = saved {
-            saved.restore(egl, self.display);
+            if saved.context != self.egl_context {
+                saved.restore(egl, self.display);
+            }
         }
     }
 }
@@ -213,14 +250,24 @@ thread_local! {
     static SESSION: RefCell<Option<EglSession>> = const { RefCell::new(None) };
 }
 
+/// 呼び出しスレッドの `SESSION` スロットを設定または解放する。
+///
+/// `Egl::enumerate_swapchain_images` が `SESSION` から `GLApi` を参照するため、
+/// 常駐ホストスレッドでも `XrSession` の生存期間中だけ保持させる。
+pub(super) fn set_thread_session(session: Option<EglSession>) {
+    SESSION.with_borrow_mut(|slot| {
+        *slot = session;
+    });
+}
+
 /// `XR_MNDX_egl_enable` 用の [`Graphics`] 実装。スワップチェーン画像は GL テクスチャ名。
 pub enum Egl {}
 
 pub struct EglSessionCreateInfo {
-    get_proc_address: sys::platform::EglGetProcAddressMNDX,
-    display: EGLDisplay,
-    config: EGLConfig,
-    context: EGLContext,
+    pub(super) get_proc_address: sys::platform::EglGetProcAddressMNDX,
+    pub(super) display: EGLDisplay,
+    pub(super) config: EGLConfig,
+    pub(super) context: EGLContext,
 }
 
 fn cvt(result: sys::Result) -> openxr::Result<sys::Result> {
@@ -375,7 +422,10 @@ impl GraphicsProviderMethods<Egl> for GraphicsProvider {
 }
 
 /// WebGL と同じデバイスにセッション用の文脈を作り、生の EGL ハンドルを取る。
-fn create_session_context(egl: &EglFns, device: Rc<SurfmanDevice>) -> Result<EglSession, Error> {
+pub(super) fn create_session_context(
+    egl: &EglFns,
+    device: Rc<SurfmanDevice>,
+) -> Result<EglSession, Error> {
     let api = device.gl_api();
     let version = match api {
         GLApi::GL => GLVersion::new(3, 2),
@@ -426,7 +476,7 @@ fn create_session_context(egl: &EglFns, device: Rc<SurfmanDevice>) -> Result<Egl
 }
 
 /// ランタイムは文脈の EGLConfig を求める。surfman は公開しないので、構成 ID から引き直す。
-fn query_config(
+pub(super) fn query_config(
     egl: &EglFns,
     display: EGLDisplay,
     context: EGLContext,
@@ -455,7 +505,7 @@ fn query_config(
 }
 
 /// GL / GLES の要件取得。仕様上セッション生成の前に呼ぶ必要があるランタイムがある。
-fn request_graphics_requirements(instance: &Instance, system: SystemId, api: GLApi) {
+pub(super) fn request_graphics_requirements(instance: &Instance, system: SystemId, api: GLApi) {
     let result = match api {
         GLApi::GL if instance.exts().khr_opengl_enable.is_some() => instance
             .graphics_requirements::<openxr::OpenGL>(system)
@@ -591,7 +641,7 @@ pub(super) fn create_copy_layer(
     })
 }
 
-unsafe fn create_page_texture(
+pub(super) unsafe fn create_page_texture(
     gl: &gl::Context,
     width: i32,
     height: i32,
@@ -636,7 +686,7 @@ unsafe fn create_page_texture(
 }
 
 /// セッション用の文脈の側（取り込みテクスチャと FBO）を作る。文脈は current であること。
-unsafe fn create_session_side(
+pub(super) unsafe fn create_session_side(
     egl: &EglFns,
     gl: &gl::Context,
     image: EGLImageKHR,
@@ -765,7 +815,7 @@ pub(super) fn destroy_copy_layer(webgl: &gl::Context, layer: CopyLayer) {
 }
 
 /// `XR_COPY_DIAG` が `1` / `on` / `true` なら、写した直後のスワップチェーン画像を読み戻す。
-fn copy_diag_enabled() -> bool {
+pub(super) fn copy_diag_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("XR_COPY_DIAG")

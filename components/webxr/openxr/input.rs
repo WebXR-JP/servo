@@ -610,6 +610,63 @@ impl OpenXRInput {
             hand_support,
         }
     }
+
+    /// コントローラの Aim レイ姿勢を取得する。トラッキング無効時は `None`。
+    pub(super) fn aim_pose(
+        &self,
+        frame_state: &FrameState,
+        base_space: &Space,
+    ) -> Option<RigidTransform3D<f32, Input, Native>> {
+        let location = self
+            .action_aim_space
+            .locate(base_space, frame_state.predicted_display_time)
+            .ok()?;
+        let pose_valid = location
+            .location_flags
+            .intersects(SpaceLocationFlags::POSITION_VALID | SpaceLocationFlags::ORIENTATION_VALID);
+        if pose_valid {
+            Some(super::transform(&location.pose))
+        } else {
+            None
+        }
+    }
+
+    /// トリガー（select）が押されているか。
+    pub(super) fn trigger_pressed<G: Graphics>(&self, session: &Session<G>) -> bool {
+        self.action_click
+            .state(session, Path::NULL)
+            .ok()
+            .is_some_and(|s| s.is_active && s.current_state)
+    }
+
+    /// グリップ（squeeze）が押されているか。
+    pub(super) fn squeeze_pressed<G: Graphics>(&self, session: &Session<G>) -> bool {
+        self.action_squeeze
+            .state(session, Path::NULL)
+            .ok()
+            .is_some_and(|s| s.is_active && s.current_state)
+    }
+
+    /// サムスティック Y 軸の現在値（非アクティブ時は 0.0）。
+    pub(super) fn thumbstick_y<G: Graphics>(&self, session: &Session<G>) -> f32 {
+        self.action_axes_common
+            .get(3)
+            .and_then(|action| action.state(session, Path::NULL).ok())
+            .filter(|s| s.is_active)
+            .map_or(0.0, |s| s.current_state)
+    }
+
+    /// 左手の Y ボタンまたは右手の B ボタンが押されているか。
+    pub(super) fn secondary_button_pressed<G: Graphics>(&self, session: &Session<G>) -> bool {
+        let action = match self.handedness {
+            Handedness::Left => self.action_buttons_left.get(1),
+            Handedness::Right => self.action_buttons_right.get(1),
+            _ => None,
+        };
+        action
+            .and_then(|a| a.state(session, Path::NULL).ok())
+            .is_some_and(|s| s.is_active && s.current_state > 0.5)
+    }
 }
 
 fn pose_for(

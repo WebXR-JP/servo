@@ -135,6 +135,8 @@ pub mod webxr {
     pub use webxr::headless::HeadlessMockDiscovery;
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub use webxr::openxr::{AppInfo as OpenXrAppInfo, OpenXrDiscovery};
+    #[cfg(target_os = "linux")]
+    pub use webxr::openxr::shell::{OpenXrShellDiscovery, OpenXrShellEvent, OpenXrShellHandle};
     pub use webxr::{Discovery, MainThreadRegistry, WebXrRegistry};
 }
 

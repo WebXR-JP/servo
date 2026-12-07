@@ -52,6 +52,8 @@ use graphics_d3d11::Backend;
 mod graphics_egl;
 #[cfg(not(target_os = "windows"))]
 use graphics_egl::Backend;
+#[cfg(not(target_os = "windows"))]
+pub mod shell;
 
 const HEIGHT: f32 = 1.4;
 
@@ -109,7 +111,7 @@ pub enum ContextMenuResult {
     Pending,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct AppInfo {
     application_name: String,
     application_version: u32,
