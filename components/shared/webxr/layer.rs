@@ -25,6 +25,13 @@ pub trait GLContexts<GL: GLTypes> {
     fn device(&self, context_id: ContextId) -> Option<GL::Device>;
     fn bindings(&mut self, context_id: ContextId) -> Option<&GL::Bindings>;
     fn context(&mut self, context_id: ContextId) -> Option<&mut GL::Context>;
+    /// XR ランタイムのセッション生成に使う GL デバイスを返す。
+    ///
+    /// セッションは WebGL の文脈より先に作られうるため、`ContextId` を取らない。
+    /// 返すデバイスは、後で作られる WebGL の文脈と同じ接続（EGLDisplay など）に属する。
+    fn session_device(&mut self) -> Option<GL::Device> {
+        None
+    }
 }
 
 impl GLTypes for () {

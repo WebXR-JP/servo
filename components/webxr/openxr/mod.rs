@@ -48,6 +48,10 @@ mod xr_copy;
 mod graphics_d3d11;
 #[cfg(target_os = "windows")]
 use graphics_d3d11::Backend;
+#[cfg(not(target_os = "windows"))]
+mod graphics_egl;
+#[cfg(not(target_os = "windows"))]
+use graphics_egl::Backend;
 
 const HEIGHT: f32 = 1.4;
 
@@ -218,7 +222,7 @@ fn create_instance(
     };
 
     let mut exts = ExtensionSet::default();
-    GraphicsProvider::enable_graphics_extensions(&mut exts);
+    GraphicsProvider::enable_graphics_extensions(&mut exts, &supported);
     if supports_hands {
         exts.ext_hand_tracking = true;
     }
@@ -459,7 +463,8 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
         let swapchain = self
             .session
             .create_swapchain(&swapchain_create_info)
-            .map_err(|e| Error::BackendSpecific(format!("Session::create_swapchain {:?}", e)))?;
+            .map_err(|e| Error::BackendSpecific(format!("Session::create_swapchain {:?}", e)))
+            .inspect_err(|e| error!("XR layer creation failed: {e:?}"))?;
 
         // TODO: Treat depth and stencil separately?
         // TODO: Use the openxr API for depth/stencil swap chains?
@@ -502,7 +507,8 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
             texture_size,
             format,
             sample_count,
-        )?;
+        )
+        .inspect_err(|e| error!("XR layer creation failed: {e:?}"))?;
         self.layers.push((context_id, layer_id));
         self.openxr_layers.insert(layer_id, openxr_layer);
         Ok(layer_id)
@@ -806,9 +812,9 @@ impl OpenXrDevice {
         let shared_data_clone = shared_data.clone();
         let mut data = shared_data.lock().unwrap();
 
-        let layer_manager = grand_manager.create_layer_manager(move |_| {
+        let layer_manager = grand_manager.create_layer_manager(move |contexts| {
             let (session, frame_waiter, frame_stream) =
-                GraphicsProvider::create_session(&instance_clone, system)?;
+                GraphicsProvider::create_session(&instance_clone, system, contexts)?;
             let (passthrough, passthrough_layer) = if supports_passthrough {
                 let flags = PassthroughFlagsFB::IS_RUNNING_AT_CREATION;
                 let purpose = PassthroughLayerPurposeFB::RECONSTRUCTION;

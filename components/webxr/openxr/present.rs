@@ -14,7 +14,9 @@
 
 use std::collections::HashMap;
 
-use euclid::{Rect, Size2D};
+#[cfg(target_os = "windows")]
+use euclid::Rect;
+use euclid::Size2D;
 use glow::{self as gl, HasContext};
 use log::error;
 use openxr::{Graphics, Swapchain};
@@ -27,7 +29,10 @@ use crate::SurfmanGL;
 
 use super::graphics::{GraphicsProvider, GraphicsProviderMethods};
 use super::Backend;
+#[cfg(target_os = "windows")]
 use super::xr_copy;
+#[cfg(not(target_os = "windows"))]
+use super::graphics_egl;
 
 /// 移動前のログtarget。`mod.rs` にあった呼び出しの観測互換（`RUST_LOG` 絞り込み等）を保つ。
 /// W3で診断を整理するまで変えない。
@@ -47,6 +52,9 @@ pub(super) enum PresentMode {
     /// GPUコピー経路。共有pbufferへ描き、`end_frame` でXR画像へ転送する。
     #[cfg(target_os = "windows")]
     GpuCopy,
+    /// EGLコピー経路。WebGLの文脈のテクスチャへ描き、`end_frame` でEGLImage経由でXR画像へ写す。
+    #[cfg(not(target_os = "windows"))]
+    EglImage,
 }
 
 impl PresentMode {
@@ -61,6 +69,13 @@ impl PresentMode {
             .unwrap_or(true)
         {
             return Self::GpuCopy;
+        }
+        #[cfg(not(target_os = "windows"))]
+        if std::env::var("XR_LAYER_MODE")
+            .map(|v| v != "import")
+            .unwrap_or(true)
+        {
+            return Self::EglImage;
         }
         Self::Import
     }
@@ -166,6 +181,20 @@ impl Presenter {
                 let color_target = device.surface_gl_texture_target();
                 (color_texture, color_target)
             },
+            #[cfg(not(target_os = "windows"))]
+            LayerPresent::EglImage(imported) => {
+                if let Err(e) = layer.swapchain.wait_image(openxr::Duration::INFINITE) {
+                    // 移動前のtargetを保つ（W3で整理）。
+                    error!(target: OLD_LOG_TARGET, "[xr-debug] wait_image failed: {:?}", e);
+                    return Err(Error::BackendSpecific(format!(
+                        "Swapchain::wait_image {:?}",
+                        e
+                    )));
+                }
+                layer.waited = true;
+                imported.acquired = Some(image);
+                (Some(imported.page_texture()), gl::TEXTURE_2D)
+            },
             #[cfg(target_os = "windows")]
             LayerPresent::GpuCopy(gpu) => {
                 if matches!(gpu.backing, xr_copy::CopyBacking::Broken) {
@@ -213,12 +242,33 @@ impl Presenter {
         layers: &[(ContextId, LayerId)],
         present_layers: &mut HashMap<LayerId, PresentLayer>,
     ) -> Vec<(u64, u32, u32, u32, u32)> {
+        // 提出診断を積むのはWindowsのGPUコピー経路だけ。
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut diag_submits = Vec::new();
         // WindowsのGPUコピー経路: 描画確定後に共有pbufferの内容をXR画像へ転送する。
         // CPU読み戻しは行わない。失敗してもpanicせず、その層の提出はstale画像のまま継続する。
         // E1では素面へ赤を描いて転送するため、contextsごと渡してbind切り替えを行う。
         match self.mode {
             PresentMode::Import => {},
+            #[cfg(not(target_os = "windows"))]
+            PresentMode::EglImage => {
+                // 描画確定後に、ページの描画先からXR画像へ写す。失敗してもpanicせず、
+                // その層の提出は前の画像のまま続ける。
+                for &(context_id, layer_id) in layers {
+                    let Some(layer) = present_layers.get_mut(&layer_id) else {
+                        continue;
+                    };
+                    let LayerPresent::EglImage(copy) = &mut layer.present else {
+                        continue;
+                    };
+                    let Some(gl) = contexts.bindings(context_id) else {
+                        continue;
+                    };
+                    if let Err(e) = graphics_egl::copy_to_swapchain(gl, copy) {
+                        error!(target: OLD_LOG_TARGET, "[xr-debug] EGL copy failed: {:?}", e);
+                    }
+                }
+            },
             #[cfg(target_os = "windows")]
             PresentMode::GpuCopy => {
                 let stats = &mut self.stats;
@@ -302,6 +352,9 @@ enum LayerPresent {
     /// GPUコピー経路。裏付けの成否（Ready/Broken）を保持する。
     #[cfg(target_os = "windows")]
     GpuCopy(GpuCopyPresent),
+    /// EGLImage経路。XR画像ごとにWebGLの文脈側のテクスチャを持つ。
+    #[cfg(not(target_os = "windows"))]
+    EglImage(graphics_egl::CopyLayer),
 }
 
 /// 従来のimport経路の層資源。XR画像から作った面テクスチャを層ごとに保持する。
@@ -395,12 +448,25 @@ impl PresentLayer {
         format: u32,
         sample_count: u32,
     ) -> Result<PresentLayer, Error> {
+        // 形式と標本数はWindowsのGPUコピー経路だけが使う。
+        #[cfg(not(target_os = "windows"))]
+        let _ = (format, sample_count);
         let images = swapchain
             .enumerate_images()
             .map_err(|e| Error::BackendSpecific(format!("Session::enumerate_images {:?}", e)))?;
         let waited = false;
         let present = match mode {
             PresentMode::Import => LayerPresent::Import(ImportPresent::new(images.len())),
+            #[cfg(not(target_os = "windows"))]
+            PresentMode::EglImage => {
+                let gl = contexts.bindings(context_id).ok_or(Error::NoMatchingDevice)?;
+                LayerPresent::EglImage(graphics_egl::create_copy_layer(
+                    gl,
+                    &images,
+                    size.width,
+                    size.height,
+                )?)
+            },
             #[cfg(target_os = "windows")]
             PresentMode::GpuCopy => LayerPresent::GpuCopy(GpuCopyPresent::new(
                 contexts,
@@ -453,6 +519,13 @@ impl PresentLayer {
             #[cfg(target_os = "windows")]
             LayerPresent::GpuCopy(gpu) => {
                 xr_copy::destroy_backing(contexts, context_id, gpu.backing);
+                None
+            },
+            #[cfg(not(target_os = "windows"))]
+            LayerPresent::EglImage(copy) => {
+                if let Some(gl) = contexts.bindings(context_id) {
+                    graphics_egl::destroy_copy_layer(gl, copy);
+                }
                 None
             },
         };

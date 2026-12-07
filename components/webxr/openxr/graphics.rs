@@ -7,16 +7,21 @@ use openxr::{ExtensionSet, FrameStream, FrameWaiter, Graphics, Instance, Session
 use surfman::{
     Context as SurfmanContext, Device as SurfmanDevice, Error as SurfmanError, SurfaceTexture,
 };
-use webxr_api::Error;
+use webxr_api::{Error, GLContexts};
+
+use crate::SurfmanGL;
 
 pub enum GraphicsProvider {}
 
 pub trait GraphicsProviderMethods<G: Graphics> {
-    fn enable_graphics_extensions(exts: &mut ExtensionSet);
+    /// 使うグラフィックス拡張を `exts` に立てる。`supported` はランタイムが公開する拡張。
+    fn enable_graphics_extensions(exts: &mut ExtensionSet, supported: &ExtensionSet);
     fn pick_format(formats: &[u32]) -> u32;
+    /// セッションを作る。WebGL スレッドで呼ばれ、`contexts` から WebGL 側のデバイスを得られる。
     fn create_session(
         instance: &Instance,
         system: SystemId,
+        contexts: &mut dyn GLContexts<SurfmanGL>,
     ) -> Result<(Session<G>, FrameWaiter, FrameStream<G>), Error>;
     fn surface_texture_from_swapchain_texture(
         image: <G as Graphics>::SwapchainImage,

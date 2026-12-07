@@ -203,7 +203,11 @@ webxr = { workspace = true, optional = true, features = ["glwindow", "headless"]
 gaol = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-webxr = { workspace = true, optional = true, features = ["glwindow", "headless", "openxr-api"] }
+webxr = { workspace = true, optional = true, features = ["glwindow", "headless", "openxr-angle"] }
+
+# Linux の OpenXR バックエンド（EGL 経路は実装中）。ローダーは実行時に読み込む。
+[target.'cfg(target_os = "linux")'.dependencies]
+webxr = { workspace = true, optional = true, features = ["openxr-api"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 servo-media-ohos = { workspace = true }

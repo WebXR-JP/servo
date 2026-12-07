@@ -40,7 +40,7 @@ pub(super) fn session_device_ptr() -> *mut ID3D11Device {
 }
 
 impl GraphicsProviderMethods<D3D11> for GraphicsProvider {
-    fn enable_graphics_extensions(exts: &mut ExtensionSet) {
+    fn enable_graphics_extensions(exts: &mut ExtensionSet, _supported: &ExtensionSet) {
         exts.khr_d3d11_enable = true;
     }
 
@@ -69,6 +69,7 @@ impl GraphicsProviderMethods<D3D11> for GraphicsProvider {
     fn create_session(
         instance: &Instance,
         system: SystemId,
+        _contexts: &mut dyn webxr_api::GLContexts<crate::SurfmanGL>,
     ) -> Result<(Session<D3D11>, FrameWaiter, FrameStream<D3D11>), Error> {
         // FIXME: We should ensure that the OpenXR runtime's texture will be shareable with
         // surfman's surfaces by validating the requirements of the XR runtime and ensuring that

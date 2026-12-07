@@ -21,7 +21,10 @@ default = ["x11"]
 angle = ["surfman/sm-angle"]
 glwindow = []
 headless = []
-openxr-api = ["angle", "openxr", "winapi", "wio", "surfman/sm-angle-default"]
+# OpenXR バックエンド本体。winapi / wio は Windows の依存なので他の OS では何も足さない。
+openxr-api = ["openxr", "winapi", "wio", "libloading"]
+# Windows の D3D11 経路。ANGLE を surfman の既定にする（従来の openxr-api と同じ構成）。
+openxr-angle = ["openxr-api", "angle", "surfman/sm-angle-default"]
 x11 = ["surfman/sm-x11"]
 
 [dependencies]
@@ -35,6 +38,10 @@ raw-window-handle = { workspace = true }
 servo-base = { workspace = true }
 surfman = { workspace = true }
 webxr-api = { workspace = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+# OpenXR の EGL 経路で libEGL を実行時に読み込む。版は Cargo.lock の既存と揃える。
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { workspace = true, features = ["d3d11", "d3dcommon", "dxgi", "libloaderapi", "winerror"], optional = true }

@@ -542,6 +542,12 @@ impl PainterSurfmanDetailsMap {
         let mut map = self.0.lock().expect("poisoned");
         map.remove(&painter_id);
     }
+
+    /// 登録済みの painter のどれか 1 つを返す。順序は定めない。
+    pub fn any_painter_id(&self) -> Option<PainterId> {
+        let map = self.0.lock().expect("poisoned");
+        map.keys().next().copied()
+    }
 }
 
 /// This trait is used as a bridge between the different GL clients

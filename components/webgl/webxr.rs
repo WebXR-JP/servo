@@ -311,4 +311,8 @@ impl WebXRContexts<WebXRSurfman> for WebGLThread {
         let data = self.make_current_if_needed(context_id.into())?;
         Some(&data.gl)
     }
+
+    fn session_device(&mut self) -> Option<Rc<Device>> {
+        self.any_device()
+    }
 }

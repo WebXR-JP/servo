@@ -428,6 +428,17 @@ impl WebGLThread {
         false
     }
 
+    /// どれかの painter のデバイスを返す。無ければ作る。WebXR のセッション生成用で、
+    /// WebGL の文脈がまだ無いときにも同じ接続のデバイスを得るために使う。
+    #[cfg(feature = "webxr")]
+    pub(crate) fn any_device(&mut self) -> Option<Rc<Device>> {
+        if let Some(device) = self.device_map.values().next() {
+            return Some(device.clone());
+        }
+        let painter_id = self.painter_surfman_details_map.any_painter_id()?;
+        self.get_or_create_device_for_painter(painter_id).ok()
+    }
+
     fn get_or_create_device_for_painter(
         &mut self,
         painter_id: PainterId,
