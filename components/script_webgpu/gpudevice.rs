@@ -427,6 +427,10 @@ where
         self.droppable.channel.clone()
     }
 
+    pub fn is_valid(&self) -> bool {
+        self.valid.get()
+    }
+
     /// <https://gpuweb.github.io/gpuweb/#lose-the-device>
     pub fn lose(&self, reason: GPUDeviceLostReason, msg: String) {
         let this = Trusted::new(self);

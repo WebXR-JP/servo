@@ -284,3 +284,47 @@ pub struct SubImage {
     pub texture_array_index: Option<u32>,
     pub viewport: Rect<i32, Viewport>,
 }
+
+/// WebXR WebGPU Binding で使用するカラーテクスチャ形式。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, MallocSizeOf)]
+pub enum WebGpuTextureFormat {
+    Rgba8Unorm,
+    Rgba8UnormSrgb,
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+}
+
+/// WebGPU プロジェクションレイヤーの作成パラメータ。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct WebGpuLayerInit {
+    pub width: u32,
+    pub height: u32,
+    pub array_layers: u32,
+    pub color_format: WebGpuTextureFormat,
+    pub usage: u32,
+}
+
+/// デバイス側から返す WebGPU レイヤーの外部メモリ情報（Opaque FD）。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WebGpuLayerExport {
+    pub layer_id: LayerId,
+    pub color_opaque_fd: i32,
+    pub allocation_size: u64,
+    pub memory_type_bits: u32,
+    pub width: u32,
+    pub height: u32,
+    pub array_layers: u32,
+}
+
+impl WebGpuLayerExport {
+    /// チャネル送信失敗などにより受け手へ渡らなかった FD を安全に閉じる。
+    pub fn close_untransferred_fd(&mut self) {
+        #[cfg(unix)]
+        if self.color_opaque_fd >= 0 {
+            use std::os::unix::io::{FromRawFd, OwnedFd};
+            // SAFETY: この `color_opaque_fd` は呼び出し側が所有する未移譲の新規 FD。
+            let _ = unsafe { OwnedFd::from_raw_fd(self.color_opaque_fd) };
+            self.color_opaque_fd = -1;
+        }
+    }
+}

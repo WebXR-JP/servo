@@ -147,6 +147,16 @@ pub trait WebGL2RenderingContextHelpers {
     fn is_webgl2_enabled(cx: &mut JSContext, global: HandleObject) -> bool;
 }
 
+#[cfg(feature = "webxr")]
+pub trait XRCompositionLayerHelpers {
+    fn is_enabled(cx: &mut JSContext, global: HandleObject) -> bool;
+}
+
+#[cfg(all(feature = "webxr", feature = "webgpu"))]
+pub trait XRGPUBindingHelpers {
+    fn is_enabled(cx: &mut JSContext, global: HandleObject) -> bool;
+}
+
 pub trait WindowHelpers {
     fn create_named_properties_object(
         cx: &mut JSContext,

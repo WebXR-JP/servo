@@ -20,7 +20,8 @@
 //! 同じ実体を指せる。surfman も Linux の面共有に同じ仕組みを使っている。
 
 use std::cell::RefCell;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_int, c_void};
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -91,6 +92,18 @@ pub(super) struct EglFns {
     ) -> EGLImageKHR,
     pub(super) destroy_image_khr: unsafe extern "C" fn(EGLDisplay, EGLImageKHR) -> EGLBoolean,
     image_target_texture_2d_oes: unsafe extern "C" fn(u32, *mut c_void),
+    export_dmabuf_image_query_mesa: Option<
+        unsafe extern "C" fn(EGLDisplay, EGLImageKHR, *mut c_int, *mut c_int, *mut u64) -> EGLBoolean,
+    >,
+    export_dmabuf_image_mesa: Option<
+        unsafe extern "C" fn(
+            EGLDisplay,
+            EGLImageKHR,
+            *mut c_int,
+            *mut EGLint,
+            *mut EGLint,
+        ) -> EGLBoolean,
+    >,
 }
 
 unsafe impl Send for EglFns {}
@@ -136,8 +149,81 @@ unsafe fn load_egl() -> Result<EglFns, String> {
             image_target_texture_2d_oes: std::mem::transmute(ext(
                 c"glEGLImageTargetTexture2DOES",
             )?),
+            export_dmabuf_image_query_mesa: get_proc_address(
+                c"eglExportDMABUFImageQueryMESA".as_ptr(),
+            )
+            .map(|f| std::mem::transmute(f)),
+            export_dmabuf_image_mesa: get_proc_address(c"eglExportDMABUFImageMESA".as_ptr())
+                .map(|f| std::mem::transmute(f)),
         })
     }
+}
+
+/// `EGLImageKHR` からエクスポートした単一プレーン DMA-BUF の情報。
+pub(super) struct DmaBufExport {
+    pub(super) fd: OwnedFd,
+    pub(super) fourcc: i32,
+    pub(super) modifier: u64,
+    pub(super) stride: u32,
+    pub(super) offset: u32,
+}
+
+/// `EGLImageKHR` を単一プレーンの DMA-BUF としてエクスポートする。
+pub(super) fn export_dmabuf_from_egl_image(
+    egl: &EglFns,
+    display: EGLDisplay,
+    image: EGLImageKHR,
+) -> Result<DmaBufExport, Error> {
+    let query_fn = egl.export_dmabuf_image_query_mesa.ok_or_else(|| {
+        Error::BackendSpecific("eglExportDMABUFImageQueryMESA が無い".into())
+    })?;
+    let export_fn = egl
+        .export_dmabuf_image_mesa
+        .ok_or_else(|| Error::BackendSpecific("eglExportDMABUFImageMESA が無い".into()))?;
+
+    let mut fourcc: c_int = 0;
+    let mut num_planes: c_int = 0;
+    let mut modifier: u64 = 0;
+    // SAFETY: `display` と `image` は呼び出し側で有効な EGLDisplay / EGLImageKHR であり、
+    // 各出力ポインタは有効なスタック変数を指す。
+    let ok = unsafe { query_fn(display, image, &mut fourcc, &mut num_planes, &mut modifier) };
+    if ok == 0 {
+        let err = unsafe { (egl.get_error)() };
+        return Err(Error::BackendSpecific(format!(
+            "eglExportDMABUFImageQueryMESA 失敗: 0x{err:x}"
+        )));
+    }
+    if num_planes != 1 {
+        return Err(Error::BackendSpecific(format!(
+            "DMA-BUF のプレーン数が 1 ではない: num_planes={num_planes} fourcc=0x{fourcc:x} modifier=0x{modifier:x}"
+        )));
+    }
+
+    let mut fd_raw: c_int = -1;
+    let mut stride: EGLint = 0;
+    let mut offset: EGLint = 0;
+    // SAFETY: `num_planes == 1` を確認済みなので各配列先頭への書き込みは 1 要素に収まる。
+    let ok = unsafe { export_fn(display, image, &mut fd_raw, &mut stride, &mut offset) };
+    if ok == 0 || fd_raw < 0 {
+        let err = unsafe { (egl.get_error)() };
+        return Err(Error::BackendSpecific(format!(
+            "eglExportDMABUFImageMESA 失敗: err=0x{err:x} fd={fd_raw}"
+        )));
+    }
+    // SAFETY: `eglExportDMABUFImageMESA` が成功して返した新規 FD の所有権を引き取る。
+    let fd = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+    if stride <= 0 || offset < 0 {
+        return Err(Error::BackendSpecific(format!(
+            "DMA-BUF のレイアウト値が不正: stride={stride} offset={offset}"
+        )));
+    }
+    Ok(DmaBufExport {
+        fd,
+        fourcc,
+        modifier,
+        stride: stride as u32,
+        offset: offset as u32,
+    })
 }
 
 /// 呼び出し時点のスレッドの current な EGL 状態。WebGL スレッドは current な文脈を
@@ -193,6 +279,7 @@ pub(super) struct EglSession {
     gl: Rc<gl::Context>,
 }
 
+#[expect(dead_code)]
 impl EglSession {
     pub(super) fn display(&self) -> EGLDisplay {
         self.display
@@ -254,6 +341,7 @@ thread_local! {
 ///
 /// `Egl::enumerate_swapchain_images` が `SESSION` から `GLApi` を参照するため、
 /// 常駐ホストスレッドでも `XrSession` の生存期間中だけ保持させる。
+#[expect(dead_code)]
 pub(super) fn set_thread_session(session: Option<EglSession>) {
     SESSION.with_borrow_mut(|slot| {
         *slot = session;

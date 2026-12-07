@@ -15,6 +15,16 @@ pub(crate) struct XRSubImage {
     viewport: Dom<XRViewport>,
 }
 
+impl XRSubImage {
+    #[cfg_attr(not(feature = "webgpu"), expect(dead_code))]
+    pub(crate) fn new_inherited(viewport: &XRViewport) -> XRSubImage {
+        XRSubImage {
+            reflector: Reflector::new(),
+            viewport: Dom::from_ref(viewport),
+        }
+    }
+}
+
 impl XRSubImageMethods<crate::DomTypeHolder> for XRSubImage {
     /// <https://immersive-web.github.io/layers/#dom-xrsubimage-viewport>
     fn Viewport(&self) -> DomRoot<XRViewport> {

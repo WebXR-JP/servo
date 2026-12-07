@@ -69,7 +69,7 @@ impl XRWebGLLayer {
         layer_id: Option<LayerId>,
     ) -> XRWebGLLayer {
         XRWebGLLayer {
-            xr_layer: XRLayer::new_inherited(session, context, layer_id),
+            xr_layer: XRLayer::new_inherited(session, Some(context), layer_id),
             antialias: init.antialias,
             depth: init.depth,
             stencil: init.stencil,
@@ -109,7 +109,9 @@ impl XRWebGLLayer {
     }
 
     pub(crate) fn context_id(&self) -> WebGLContextId {
-        self.xr_layer.context_id()
+        self.xr_layer
+            .context_id()
+            .expect("XRWebGLLayer には常に WebGLRenderingContext が紐づく")
     }
 
     pub(crate) fn session(&self) -> &XRSession {
@@ -228,7 +230,9 @@ impl XRWebGLLayer {
     }
 
     pub(crate) fn context(&self) -> &WebGLRenderingContext {
-        self.xr_layer.context()
+        self.xr_layer
+            .context()
+            .expect("XRWebGLLayer には常に WebGLRenderingContext が紐づく")
     }
 }
 

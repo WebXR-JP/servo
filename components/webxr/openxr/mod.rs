@@ -54,6 +54,8 @@ mod graphics_egl;
 use graphics_egl::Backend;
 #[cfg(not(target_os = "windows"))]
 pub mod shell;
+#[cfg(not(target_os = "windows"))]
+mod shell_vulkan;
 
 const HEIGHT: f32 = 1.4;
 
@@ -139,26 +141,42 @@ struct ViewInfo<Eye> {
     view: openxr::View,
     extent: Extent2Di,
     cached_projection: Transform3D<f32, Eye, Display>,
+    zero_to_one: bool,
 }
 
 impl<Eye> ViewInfo<Eye> {
     fn set_view(&mut self, view: openxr::View, clip_planes: ClipPlanes) {
+        self.set_view_with_depth_range(view, clip_planes, false);
+    }
+
+    fn set_view_with_depth_range(
+        &mut self,
+        view: openxr::View,
+        clip_planes: ClipPlanes,
+        zero_to_one: bool,
+    ) {
         self.view.pose = view.pose;
-        if self.view.fov.angle_left != view.fov.angle_left ||
+        if self.zero_to_one != zero_to_one ||
+            self.view.fov.angle_left != view.fov.angle_left ||
             self.view.fov.angle_right != view.fov.angle_right ||
             self.view.fov.angle_up != view.fov.angle_up ||
             self.view.fov.angle_down != view.fov.angle_down
         {
             // It's fine if this happens occasionally, but if this happening very
             // often we should stop caching
-            warn!("FOV changed, updating projection matrices");
+            warn!("FOV or depth range changed, updating projection matrices");
             self.view.fov = view.fov;
+            self.zero_to_one = zero_to_one;
             self.recompute_projection(clip_planes);
         }
     }
 
     fn recompute_projection(&mut self, clip_planes: ClipPlanes) {
-        self.cached_projection = fov_to_projection_matrix(&self.view.fov, clip_planes);
+        self.cached_projection = if self.zero_to_one {
+            fov_to_projection_matrix_zero_to_one(&self.view.fov, clip_planes)
+        } else {
+            fov_to_projection_matrix(&self.view.fov, clip_planes)
+        };
     }
 
     fn view(&self) -> View<Eye> {
@@ -203,6 +221,30 @@ fn create_instance(
     needs_passthrough: bool,
     app_info: &AppInfo,
 ) -> Result<CreatedInstance, String> {
+    create_instance_inner(
+        needs_hands,
+        needs_secondary,
+        needs_passthrough,
+        false,
+        app_info,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn create_vulkan_instance(
+    needs_hands: bool,
+    app_info: &AppInfo,
+) -> Result<CreatedInstance, String> {
+    create_instance_inner(needs_hands, false, false, true, app_info)
+}
+
+fn create_instance_inner(
+    needs_hands: bool,
+    needs_secondary: bool,
+    needs_passthrough: bool,
+    use_vulkan: bool,
+    app_info: &AppInfo,
+) -> Result<CreatedInstance, String> {
     let entry = unsafe { Entry::load().map_err(|e| format!("Entry::load {:?}", e))? };
     let supported = entry
         .enumerate_extensions()
@@ -224,7 +266,14 @@ fn create_instance(
     };
 
     let mut exts = ExtensionSet::default();
-    GraphicsProvider::enable_graphics_extensions(&mut exts, &supported);
+    if use_vulkan {
+        if !supported.khr_vulkan_enable2 {
+            return Err(String::from("OpenXR ランタイムが XR_KHR_vulkan_enable2 に対応していない"));
+        }
+        exts.khr_vulkan_enable2 = true;
+    } else {
+        GraphicsProvider::enable_graphics_extensions(&mut exts, &supported);
+    }
     if supports_hands {
         exts.ext_hand_tracking = true;
     }
@@ -1017,6 +1066,7 @@ impl OpenXrDevice {
                 view: VIEW_INIT,
                 extent: secondary_extent,
                 cached_projection: Transform3D::identity(),
+                zero_to_one: false,
             };
 
             (Some(secondary), Some(secondary_blend_mode))
@@ -1037,11 +1087,13 @@ impl OpenXrDevice {
             view: VIEW_INIT,
             extent: left_extent,
             cached_projection: Transform3D::identity(),
+            zero_to_one: false,
         };
         let right = ViewInfo {
             view: VIEW_INIT,
             extent: right_extent,
             cached_projection: Transform3D::identity(),
+            zero_to_one: false,
         };
         *data = Some(SharedData {
             frame_state: None,
@@ -1585,6 +1637,20 @@ fn transform<Src, Dst>(pose: &Posef) -> RigidTransform3D<f32, Src, Dst> {
 #[inline]
 fn fov_to_projection_matrix<T, U>(fov: &Fovf, clip_planes: ClipPlanes) -> Transform3D<f32, T, U> {
     util::fov_to_projection_matrix(
+        fov.angle_left,
+        fov.angle_right,
+        fov.angle_up,
+        fov.angle_down,
+        clip_planes,
+    )
+}
+
+#[inline]
+fn fov_to_projection_matrix_zero_to_one<T, U>(
+    fov: &Fovf,
+    clip_planes: ClipPlanes,
+) -> Transform3D<f32, T, U> {
+    util::fov_to_projection_matrix_zero_to_one(
         fov.angle_left,
         fov.angle_right,
         fov.angle_up,

@@ -10,7 +10,7 @@ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use crate::{
     ContextId, EnvironmentBlendMode, Error, Event, Floor, Frame, HitTestId, HitTestSource,
     InputSource, LayerId, LayerInit, Native, Quitter, Session, SessionBuilder, SessionInit,
-    SessionMode, Viewports,
+    SessionMode, Viewports, WebGpuLayerExport, WebGpuLayerInit,
 };
 
 /// A trait for discovering XR devices
@@ -31,6 +31,14 @@ pub trait DeviceAPI: 'static {
 
     /// Destroy a layer
     fn destroy_layer(&mut self, context_id: ContextId, layer_id: LayerId);
+
+    /// WebGPU プロジェクションレイヤーを作成する。
+    fn create_webgpu_layer(&mut self, _init: WebGpuLayerInit) -> Result<WebGpuLayerExport, Error> {
+        Err(Error::NoMatchingDevice)
+    }
+
+    /// WebGPU プロジェクションレイヤーを破棄する。
+    fn destroy_webgpu_layer(&mut self, _layer_id: LayerId) {}
 
     /// The transform from native coordinates to the floor.
     fn floor_transform(&self) -> Option<RigidTransform3D<f32, Native, Floor>>;

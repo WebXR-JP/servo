@@ -100,6 +100,37 @@ impl<D: Equivalence> GPUTexture<D> {
     }
 
     #[expect(clippy::too_many_arguments)]
+    pub fn new_external(
+        cx: &mut JSContext,
+        global: &D::GlobalScope,
+        texture: WebGPUTexture,
+        device: &D::GPUDevice,
+        channel: WebGPU,
+        texture_size: Extent3d,
+        mip_level_count: u32,
+        sample_count: u32,
+        dimension: GPUTextureDimension,
+        format: GPUTextureFormat,
+        texture_usage: u32,
+        label: USVString,
+    ) -> DomRoot<Self> {
+        Self::new(
+            cx,
+            global,
+            texture,
+            device,
+            channel,
+            texture_size,
+            mip_level_count,
+            sample_count,
+            dimension,
+            format,
+            texture_usage,
+            label,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &D::GlobalScope,

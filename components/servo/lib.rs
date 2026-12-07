@@ -137,6 +137,8 @@ pub mod webxr {
     pub use webxr::openxr::{AppInfo as OpenXrAppInfo, OpenXrDiscovery};
     #[cfg(target_os = "linux")]
     pub use webxr::openxr::shell::{OpenXrShellDiscovery, OpenXrShellEvent, OpenXrShellHandle};
+    #[cfg(feature = "webgpu")]
+    pub use webgpu::set_xr_vulkan_device_uuid;
     pub use webxr::{Discovery, MainThreadRegistry, WebXrRegistry};
 }
 

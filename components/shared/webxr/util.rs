@@ -129,3 +129,81 @@ pub fn frustum_to_projection_matrix<T, U>(
         0.,
     )
 }
+
+#[inline]
+/// Construct a projection matrix for WebGPU `[0, 1]` depth range given four frustum angles.
+pub fn fov_to_projection_matrix_zero_to_one<T, U>(
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    clip_planes: ClipPlanes,
+) -> Transform3D<f32, T, U> {
+    let near = clip_planes.near;
+    let left = left.tan() * near;
+    let right = right.tan() * near;
+    let top = top.tan() * near;
+    let bottom = bottom.tan() * near;
+
+    frustum_to_projection_matrix_zero_to_one(left, right, top, bottom, clip_planes)
+}
+
+#[inline]
+/// Construct a projection matrix for WebGPU `[0, 1]` depth range given frustum extents on near plane.
+pub fn frustum_to_projection_matrix_zero_to_one<T, U>(
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    clip_planes: ClipPlanes,
+) -> Transform3D<f32, T, U> {
+    let near = clip_planes.near;
+    let far = clip_planes.far;
+
+    let w = right - left;
+    let h = top - bottom;
+    let d = far - near;
+
+    // Column-major order (WebGPU NDC z in [0, 1])
+    Transform3D::new(
+        2. * near / w,
+        0.,
+        0.,
+        0.,
+        0.,
+        2. * near / h,
+        0.,
+        0.,
+        (right + left) / w,
+        (top + bottom) / h,
+        -far / d,
+        -1.,
+        0.,
+        0.,
+        -far * near / d,
+        0.,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_matrix_zero_to_one_maps_near_and_far() {
+        let mut clip = ClipPlanes::default();
+        clip.update(0.1, 100.0);
+        let m = fov_to_projection_matrix_zero_to_one::<(), ()>(
+            -0.5, 0.5, 0.5, -0.5, clip,
+        )
+        .to_array();
+
+        let ndc_z = |view_z: f32| -> f32 {
+            let clip_z = view_z * m[10] + m[14];
+            let clip_w = view_z * m[11] + m[15];
+            clip_z / clip_w
+        };
+        assert!((ndc_z(-0.1) - 0.0).abs() < 1e-5);
+        assert!((ndc_z(-100.0) - 1.0).abs() < 1e-5);
+    }
+}

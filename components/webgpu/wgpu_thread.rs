@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use log::{info, warn};
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager, WebRenderImageHandlerType};
 use rustc_hash::FxHashMap;
-use servo_base::generic_channel::{GenericReceiver, GenericSender, GenericSharedMemory};
+use servo_base::generic_channel::{
+    GenericOneshotSender, GenericReceiver, GenericSender, GenericSharedMemory,
+};
 use servo_base::id::PipelineId;
 use servo_config::pref;
 use webgpu_traits::id::DeviceId;
@@ -142,9 +144,10 @@ impl WGPU {
         }
     }
 
-    pub(crate) fn run(&mut self) {
-        loop {
-            if let Ok(msg) = self.receiver.recv() {
+    pub(crate) fn run(mut self) -> Option<GenericOneshotSender<()>> {
+        let mut exit_sender = None;
+        while let Ok(msg) = self.receiver.recv() {
+            {
                 log::trace!("recv: {msg:?}");
                 match msg {
                     WebGPURequest::SetImageKey {
@@ -489,9 +492,7 @@ impl WGPU {
                         global.texture_destroy(texture_id);
                     },
                     WebGPURequest::Exit(sender) => {
-                        if let Err(e) = sender.send(()) {
-                            warn!("Failed to send response to WebGPURequest::Exit ({})", e)
-                        }
+                        exit_sender = Some(sender);
                         break;
                     },
                     WebGPURequest::DropCommandEncoder(id) => {
@@ -530,13 +531,18 @@ impl WGPU {
                         adapter_id,
                     } => {
                         let global = &self.global;
-                        let response = self
-                            .global
-                            .request_adapter(
+                        let matched_id = webgpu_traits::xr_vulkan_device_uuid().and_then(|uuid| {
+                            select_xr_adapter_by_uuid(global, uuid, adapter_id)
+                        });
+                        let adapter_res = match matched_id {
+                            Some(id) => Ok(id),
+                            None => self.global.request_adapter(
                                 &options,
                                 wgpu_types::Backends::all(),
                                 Some(adapter_id),
-                            )
+                            ),
+                        };
+                        let response = adapter_res
                             .map(|adapter_id| {
                                 // TODO: can we do this lazily
                                 let adapter_info = global.adapter_get_info(adapter_id);
@@ -580,6 +586,9 @@ impl WGPU {
                         let features = global.adapter_features(adapter_id.0);
                         if features.contains(wgpu_types::Features::EXTERNAL_TEXTURE) {
                             desc.required_features |= wgpu_types::Features::EXTERNAL_TEXTURE;
+                        }
+                        if features.contains(wgpu_types::Features::VULKAN_EXTERNAL_MEMORY_FD) {
+                            desc.required_features |= wgpu_types::Features::VULKAN_EXTERNAL_MEMORY_FD;
                         }
                         let device = WebGPUDevice(device_id);
                         let queue = WebGPUQueue(queue_id);
@@ -1281,12 +1290,50 @@ impl WGPU {
                         );
                         self.maybe_dispatch_wgpu_error(device_id, result.err());
                     },
+                    WebGPURequest::ImportXrExternalTexture {
+                        device_id,
+                        texture_id,
+                        descriptor,
+                        opaque_fd,
+                        allocation_size,
+                        memory_type_bits,
+                        sender,
+                    } => {
+                        let res = import_xr_external_texture(
+                            &self.global,
+                            device_id,
+                            texture_id,
+                            &descriptor,
+                            opaque_fd,
+                            allocation_size,
+                            memory_type_bits,
+                        );
+                        let _ = sender.send(res);
+                    },
+                    WebGPURequest::SyncXrLayer {
+                        device_id,
+                        queue_id,
+                        texture_id,
+                        command_encoder_id,
+                        command_buffer_id,
+                        sender,
+                    } => {
+                        let res = self.sync_xr_layer(
+                            device_id,
+                            queue_id,
+                            texture_id,
+                            command_encoder_id,
+                            command_buffer_id,
+                        );
+                        let _ = sender.send(res);
+                    },
                 }
             }
         }
         if let Err(e) = self.script_sender.send(WebGPUMsg::Exit) {
             warn!("Failed to send WebGPUMsg::Exit to script ({})", e);
         }
+        exit_sender
     }
 
     #[inline]
@@ -1332,4 +1379,313 @@ impl WGPU {
             }
         } // else device is lost
     }
+
+    fn sync_xr_layer(
+        &self,
+        device_id: DeviceId,
+        queue_id: id::QueueId,
+        texture_id: id::TextureId,
+        command_encoder_id: id::CommandEncoderId,
+        command_buffer_id: id::CommandBufferId,
+    ) -> Result<(), String> {
+        let (_, enc_err) = self.global.device_create_command_encoder(
+            device_id,
+            &Default::default(),
+            Some(command_encoder_id),
+        );
+        if let Some(err) = enc_err {
+            return Err(format!("device_create_command_encoder 失敗: {err:?}"));
+        }
+
+        let trans_res = self.global.command_encoder_transition_resources(
+            command_encoder_id,
+            std::iter::empty(),
+            std::iter::once(wgpu_types::TextureTransition {
+                texture: texture_id,
+                selector: None,
+                state: wgpu_types::TextureUses::COPY_SRC,
+            }),
+        );
+        if let Err(err) = trans_res {
+            self.global.command_encoder_drop(command_encoder_id);
+            let _ = self
+                .script_sender
+                .send(WebGPUMsg::FreeCommandEncoder(command_encoder_id));
+            return Err(format!("command_encoder_transition_resources 失敗: {err:?}"));
+        }
+
+        let (_, fin_err) = self.global.command_encoder_finish(
+            command_encoder_id,
+            &Default::default(),
+            Some(command_buffer_id),
+        );
+        self.global.command_encoder_drop(command_encoder_id);
+        let _ = self
+            .script_sender
+            .send(WebGPUMsg::FreeCommandEncoder(command_encoder_id));
+        if let Some((_, err)) = fin_err {
+            self.global.command_buffer_drop(command_buffer_id);
+            let _ = self
+                .script_sender
+                .send(WebGPUMsg::FreeCommandBuffer(command_buffer_id));
+            return Err(format!("command_encoder_finish 失敗: {err:?}"));
+        }
+
+        let submit_res = {
+            let _guard = self.poller.lock();
+            self.global.queue_submit(queue_id, &[command_buffer_id])
+        };
+        self.global.command_buffer_drop(command_buffer_id);
+        let _ = self
+            .script_sender
+            .send(WebGPUMsg::FreeCommandBuffer(command_buffer_id));
+        if let Err((_, err)) = submit_res {
+            return Err(format!("queue_submit 失敗: {err:?}"));
+        }
+
+        let poll_res = {
+            let _guard = self.poller.lock();
+            self.global.device_poll(
+                device_id,
+                wgpu_types::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                },
+            )
+        };
+        if let Err(err) = poll_res {
+            return Err(format!("device_poll 失敗: {err:?}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+fn select_xr_adapter_by_uuid(
+    global: &wgpu_core::global::Global,
+    target_uuid: [u8; 16],
+    adapter_id: id::AdapterId,
+) -> Option<id::AdapterId> {
+    use wgpu_hal::Instance as _;
+
+    // SAFETY: `global` の Vulkan インスタンスが生存中であり、参照のみを行う。
+    let hal_instance = unsafe { global.instance_as_hal::<wgpu_hal::api::Vulkan>() }?;
+    // SAFETY: `hal_instance` は有効な `wgpu_hal::vulkan::Instance`。
+    let exposed_adapters = unsafe { hal_instance.enumerate_adapters(None) };
+    for exposed in exposed_adapters {
+        let mut id_props = ash::vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        let raw_instance = exposed.adapter.shared_instance().raw_instance();
+        let raw_phys = exposed.adapter.raw_physical_device();
+        // SAFETY: `raw_instance` と `raw_phys` は `enumerate_adapters` が返した有効値。
+        unsafe {
+            raw_instance.get_physical_device_properties2(raw_phys, &mut props2);
+        }
+        if id_props.device_uuid == target_uuid {
+            info!("WebGPU アダプタが OpenXR Vulkan deviceUUID と一致した");
+            // SAFETY: `exposed` は `global` の内部インスタンスから取得したもの。
+            let id = unsafe {
+                global.create_adapter_from_hal(
+                    wgpu_hal::DynExposedAdapter::from(exposed),
+                    Some(adapter_id),
+                )
+            };
+            return Some(id);
+        }
+    }
+    warn!("OpenXR Vulkan deviceUUID に一致する WebGPU アダプタが見つからないため既定選択へ戻す");
+    None
+}
+
+#[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios")))))]
+fn select_xr_adapter_by_uuid(
+    _global: &wgpu_core::global::Global,
+    _target_uuid: [u8; 16],
+    _adapter_id: id::AdapterId,
+) -> Option<id::AdapterId> {
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+fn import_xr_external_texture(
+    global: &wgpu_core::global::Global,
+    device_id: DeviceId,
+    texture_id: id::TextureId,
+    descriptor: &TextureDescriptor<'static>,
+    opaque_fd: i32,
+    allocation_size: u64,
+    memory_type_bits: u32,
+) -> Result<(), String> {
+    use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
+
+    use ash::vk;
+
+    // 失敗時も確実に閉じるため即座に `OwnedFd` で所有する。
+    // SAFETY: `opaque_fd` は呼び出し側が dup/export した新規 FD の所有権移転。
+    let fd = unsafe { OwnedFd::from_raw_fd(opaque_fd) };
+
+    let vk_format = match descriptor.format {
+        TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        other => {
+            return Err(format!("WebXR 外部テクスチャ未対応フォーマット: {other:?}"));
+        },
+    };
+
+    let mut core_desc = descriptor.clone();
+    core_desc.usage |= TextureUsages::COPY_SRC | TextureUsages::RENDER_ATTACHMENT;
+
+    let mut vk_usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    let mut hal_usage = wgpu_types::TextureUses::COPY_SRC | wgpu_types::TextureUses::COLOR_TARGET;
+    if core_desc.usage.contains(TextureUsages::COPY_DST) {
+        vk_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+        hal_usage |= wgpu_types::TextureUses::COPY_DST;
+    }
+    if core_desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
+        vk_usage |= vk::ImageUsageFlags::SAMPLED;
+        hal_usage |= wgpu_types::TextureUses::RESOURCE;
+    }
+    if core_desc.usage.contains(TextureUsages::STORAGE_BINDING) {
+        vk_usage |= vk::ImageUsageFlags::STORAGE;
+        hal_usage |= wgpu_types::TextureUses::STORAGE_READ_WRITE;
+    }
+
+    let hal_tex = {
+        // SAFETY: `device_id` の有効期間内でのみ生 Vulkan ハンドルを参照する。
+        let hal_device = unsafe { global.device_as_hal::<wgpu_hal::api::Vulkan>(device_id) }
+            .ok_or_else(|| String::from("WebGPU デバイスが Vulkan バックエンドではない"))?;
+        let raw_instance = hal_device.shared_instance().raw_instance();
+        let raw_phys = hal_device.raw_physical_device();
+        let raw_device = hal_device.raw_device();
+
+        let mut ext_image_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D {
+                width: core_desc.size.width,
+                height: core_desc.size.height,
+                depth: 1,
+            })
+            .mip_levels(core_desc.mip_level_count)
+            .array_layers(core_desc.size.depth_or_array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk_usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_image_info);
+
+        // SAFETY: `raw_device` は有効で `VK_KHR_external_memory_fd` が有効化済み。
+        let image = unsafe { raw_device.create_image(&image_info, None) }
+            .map_err(|e| format!("vkCreateImage(OpaqueFD) 失敗: {e:?}"))?;
+
+        // SAFETY: `image` は直前に作成した有効なハンドル。
+        let reqs = unsafe { raw_device.get_image_memory_requirements(image) };
+        // SAFETY: `raw_instance` と `raw_phys` は有効。
+        let mem_props = unsafe { raw_instance.get_physical_device_memory_properties(raw_phys) };
+        let combined_bits = if memory_type_bits != 0 {
+            reqs.memory_type_bits & memory_type_bits
+        } else {
+            reqs.memory_type_bits
+        };
+        let mem_type_index = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                (combined_bits & (1u32 << i)) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| (0..mem_props.memory_type_count).find(|&i| (combined_bits & (1u32 << i)) != 0))
+            .ok_or_else(|| {
+                unsafe { raw_device.destroy_image(image, None) };
+                format!(
+                    "OpaqueFD に適合するメモリ型が無い: reqs=0x{:x} exported=0x{:x}",
+                    reqs.memory_type_bits, memory_type_bits
+                )
+            })?;
+
+        let fd_raw = fd.into_raw_fd();
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut import_fd = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+            .fd(fd_raw);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size.max(allocation_size))
+            .memory_type_index(mem_type_index)
+            .push_next(&mut import_fd)
+            .push_next(&mut dedicated);
+
+        // SAFETY: 成功時は `fd_raw` がドライバへ渡り、失敗時は `OwnedFd::from_raw_fd` で閉じる。
+        let memory = match unsafe { raw_device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(e) => {
+                let _ = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+                unsafe { raw_device.destroy_image(image, None) };
+                return Err(format!("vkAllocateMemory(OpaqueFD) 失敗: {e:?}"));
+            },
+        };
+
+        // SAFETY: `image` と `memory` は互換で未バインド。
+        if let Err(e) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                raw_device.free_memory(memory, None);
+                raw_device.destroy_image(image, None);
+            }
+            return Err(format!("vkBindImageMemory(OpaqueFD) 失敗: {e:?}"));
+        }
+
+        let hal_desc = wgpu_hal::TextureDescriptor {
+            label: None,
+            size: core_desc.size,
+            mip_level_count: core_desc.mip_level_count,
+            sample_count: core_desc.sample_count,
+            dimension: core_desc.dimension,
+            format: core_desc.format,
+            usage: hal_usage,
+            memory_flags: wgpu_hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        };
+        // SAFETY: `image` と `memory` は上で `hal_desc` に従って確保・バインド済みであり、
+        // 以後の所有権を `wgpu-hal` に委ねる。
+        unsafe {
+            hal_device.texture_from_raw(
+                image,
+                &hal_desc,
+                None,
+                wgpu_hal::vulkan::TextureMemory::Dedicated(memory),
+            )
+        }
+    };
+
+    // SAFETY: `hal_tex` は同一 `device_id` 上で作成され、初期レイアウトは `UNDEFINED`。
+    let (_, err) = unsafe {
+        global.create_texture_from_hal(
+            Box::new(hal_tex),
+            device_id,
+            &core_desc,
+            wgpu_types::TextureUses::UNINITIALIZED,
+            Some(texture_id),
+        )
+    };
+    if let Some(err) = err {
+        return Err(format!("create_texture_from_hal 失敗: {err:?}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios")))))]
+fn import_xr_external_texture(
+    _global: &wgpu_core::global::Global,
+    _device_id: DeviceId,
+    _texture_id: id::TextureId,
+    _descriptor: &TextureDescriptor<'static>,
+    _opaque_fd: i32,
+    _allocation_size: u64,
+    _memory_type_bits: u32,
+) -> Result<(), String> {
+    Err(String::from("WebXR 外部テクスチャのインポートはこの OS で未対応"))
 }

@@ -336,4 +336,23 @@ pub enum WebGPURequest {
         device_id: DeviceId,
     },
     DropRenderBundleEncoder(RenderBundleEncoderId),
+    /// OpenXR シェルが export した外部メモリ（Opaque FD）を `GPUTexture` として取り込む。
+    ImportXrExternalTexture {
+        device_id: DeviceId,
+        texture_id: TextureId,
+        descriptor: TextureDescriptor<'static>,
+        opaque_fd: i32,
+        allocation_size: u64,
+        memory_type_bits: u32,
+        sender: GenericSender<Result<(), String>>,
+    },
+    /// WebXR フレーム提出前に外部テクスチャを `COPY_SRC` へ遷移し、キュー完了まで同期する。
+    SyncXrLayer {
+        device_id: DeviceId,
+        queue_id: QueueId,
+        texture_id: TextureId,
+        command_encoder_id: CommandEncoderId,
+        command_buffer_id: CommandBufferId,
+        sender: GenericSender<Result<(), String>>,
+    },
 }

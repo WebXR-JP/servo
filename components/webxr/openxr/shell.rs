@@ -2,22 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! 常駐 OpenXR シェル（Linux / `XR_MNDX_egl_enable` 専用）。
+//! 常駐 OpenXR シェル（Linux / `XR_KHR_vulkan_enable2` 専用）。
 //!
-//! 起動時に単一の `XrSession` を確立し、破棄せずに維持したまま、
+//! 起動時に単一の `XrSession<Vulkan>` を確立し、破棄せずに維持したまま、
 //! 2D 平面ブラウザ（`CompositionLayerQuad`）と WebXR `immersive-vr`
 //! （`CompositionLayerProjection`）を動的に切り替えて提示する。
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::num::NonZeroU32;
 use std::ops::Deref;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ash::vk;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use euclid::{Angle, Point2D, Rect, RigidTransform3D, Rotation3D, Size2D, Transform3D, Vector3D};
 use glow::{self as gl, HasContext, PixelUnpackData};
@@ -28,7 +27,7 @@ use openxr::{
     EnvironmentBlendMode, Extent2Df, Extent2Di, FrameState, FrameStream, FrameWaiter, Instance,
     Posef, Quaternionf, ReferenceSpaceType, Session, SessionState, Space, SpaceLocationFlags,
     Swapchain, SwapchainCreateFlags, SwapchainCreateInfo, SwapchainSubImage, SwapchainUsageFlags,
-    Vector3f, ViewConfigurationType,
+    Vector3f, ViewConfigurationType, Vulkan,
 };
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use webxr_api::util::ClipPlanes;
@@ -37,18 +36,18 @@ use webxr_api::{
     GLContexts, InputId, InputSource, LayerGrandManager, LayerId, LayerInit, LayerManager,
     LayerManagerAPI, LeftEye, Native, Quitter, RightEye, SelectKind, Session as WebXrSession,
     SessionBuilder, SessionInit, SessionMode, SubImage, SubImages, ViewerPose, Viewports, Views,
-    Visibility,
+    Visibility, WebGpuLayerExport, WebGpuLayerInit,
 };
 
-use super::graphics::{GraphicsProvider, GraphicsProviderMethods};
 use super::graphics_egl::{
-    self, Backend, EGLDisplay, EGLImageKHR, EGL_GL_TEXTURE_2D_KHR, EGL_IMAGE_PRESERVED_KHR,
-    EGL_NONE, EGL_NO_IMAGE_KHR, EGL_TRUE, EglSessionCreateInfo,
+    self, DmaBufExport, EGLDisplay, EGLImageKHR, EGL_GL_TEXTURE_2D_KHR, EGL_IMAGE_PRESERVED_KHR,
+    EGL_NONE, EGL_NO_IMAGE_KHR, EGL_TRUE,
 };
 use super::input::OpenXRInput;
 use super::interaction_profiles::get_profiles_from_path;
+use super::shell_vulkan::{ExportedOpaqueImage, ImportedDmaBufImage, VulkanContext};
 use super::{
-    AppInfo, CreatedInstance, HEIGHT, IDENTITY_POSE, VIEW_INIT, ViewInfo, create_instance,
+    AppInfo, CreatedInstance, HEIGHT, IDENTITY_POSE, VIEW_INIT, ViewInfo, create_vulkan_instance,
     image_rect, transform,
 };
 use crate::SurfmanGL;
@@ -99,17 +98,10 @@ struct QuadCursor {
     pressed: bool,
 }
 
-/// WebGL スレッドで生成した `EGLImageKHR` をホストスレッドへ渡すためのラッパー。
-#[derive(Clone, Copy)]
-struct SendEglImage(EGLImageKHR);
-
-// SAFETY: `EGLImageKHR` は同一 `EGLDisplay` 内の複数 GL コンテキスト／スレッド間で
-// 共有できる不透明ハンドルであり、破棄はホスト側の参照解放後に行う。
-unsafe impl Send for SendEglImage {}
-
 /// 常駐ホストスレッドへの制御コマンド。
 enum HostCmd {
     AttachWebXr {
+        is_webgpu: bool,
         reply: Sender<Result<AttachInfo, Error>>,
     },
     SetWebXrQuitter {
@@ -119,8 +111,12 @@ enum HostCmd {
         layer_id: LayerId,
         width: i32,
         height: i32,
-        egl_image: SendEglImage,
+        dmabuf: DmaBufExport,
         reply: Sender<Result<(), Error>>,
+    },
+    CreateWebGpuLayer {
+        init: WebGpuLayerInit,
+        reply: Sender<Result<WebGpuLayerExport, Error>>,
     },
     DestroyWebXrLayer {
         layer_id: LayerId,
@@ -192,6 +188,8 @@ struct ShellShared {
     webxr_active: AtomicBool,
     alive: AtomicBool,
     supports_hands: AtomicBool,
+    enable_webgpu: bool,
+    vulkan_device_uuid: Mutex<Option<[u8; 16]>>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -218,11 +216,11 @@ impl ShellShared {
 }
 
 impl OpenXrShellHandle {
-    /// 常駐 OpenXR ホストスレッドを起動し、`XrSession` の開始まで同期で待つ。
+    /// 常駐 OpenXR ホストスレッドを起動し、`XrSession<Vulkan>` の開始まで同期で待つ。
     pub fn start(
-        connection: surfman::Connection,
         app_info: AppInfo,
         on_event: Box<dyn Fn() + Send + Sync>,
+        enable_webgpu: bool,
     ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
@@ -235,6 +233,8 @@ impl OpenXrShellHandle {
             webxr_active: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             supports_hands: AtomicBool::new(false),
+            enable_webgpu,
+            vulkan_device_uuid: Mutex::new(None),
             join_handle: Mutex::new(None),
         });
 
@@ -243,7 +243,6 @@ impl OpenXrShellHandle {
             .name("xrift-openxr-shell".to_string())
             .spawn(move || {
                 host_thread_main(
-                    connection,
                     app_info,
                     cmd_rx,
                     event_tx,
@@ -277,6 +276,11 @@ impl OpenXrShellHandle {
         OpenXrShellDiscovery {
             shared: Arc::clone(&self.shared),
         }
+    }
+
+    /// 常駐シェルが確立した OpenXR 物理 GPU の Vulkan `deviceUUID` を返す。
+    pub fn vulkan_device_uuid(&self) -> Option<[u8; 16]> {
+        *self.shared.vulkan_device_uuid.lock().unwrap()
     }
 
     /// 2D ブラウザの最新描画フレーム（top-down RGBA8）を提出する。
@@ -352,6 +356,9 @@ impl DiscoveryAPI<SurfmanGL> for OpenXrShellDiscovery {
         if self.shared.supports_hands.load(Ordering::Acquire) {
             supported_features.push("hand-tracking".into());
         }
+        if self.shared.enable_webgpu {
+            supported_features.push("webgpu".into());
+        }
         let granted_features = init.validate(mode, &supported_features)?;
         let shared = Arc::clone(&self.shared);
         xr.spawn(move |grand_manager| {
@@ -369,6 +376,7 @@ struct OpenXrShellDevice {
     shared: Arc<ShellShared>,
     events: EventBuffer,
     layer_manager: LayerManager,
+    webgpu_layers: HashMap<LayerId, WebGpuLayerInit>,
     attach_info: AttachInfo,
     granted_features: Vec<String>,
     clip_planes: ClipPlanes,
@@ -381,10 +389,14 @@ impl OpenXrShellDevice {
         granted_features: Vec<String>,
         grand_manager: LayerGrandManager<SurfmanGL>,
     ) -> Result<Self, Error> {
+        let is_webgpu = granted_features.iter().any(|f| f == "webgpu");
         let (tx, rx) = crossbeam_channel::bounded(1);
         shared
             .cmd_tx
-            .send(HostCmd::AttachWebXr { reply: tx })
+            .send(HostCmd::AttachWebXr {
+                is_webgpu,
+                reply: tx,
+            })
             .map_err(|_| Error::CommunicationError)?;
         let attach_info = rx.recv().map_err(|_| Error::CommunicationError)??;
 
@@ -408,6 +420,7 @@ impl OpenXrShellDevice {
             shared,
             events,
             layer_manager,
+            webgpu_layers: HashMap::new(),
             attach_info,
             granted_features,
             clip_planes: ClipPlanes::default(),
@@ -458,6 +471,33 @@ impl DeviceAPI for OpenXrShellDevice {
         self.layer_manager.destroy_layer(context_id, layer_id)
     }
 
+    fn create_webgpu_layer(&mut self, init: WebGpuLayerInit) -> Result<WebGpuLayerExport, Error> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.shared
+            .cmd_tx
+            .send(HostCmd::CreateWebGpuLayer { init, reply: tx })
+            .map_err(|_| Error::CommunicationError)?;
+        let export = rx.recv().map_err(|_| Error::CommunicationError)??;
+        self.webgpu_layers.insert(export.layer_id, init);
+        Ok(export)
+    }
+
+    fn destroy_webgpu_layer(&mut self, layer_id: LayerId) {
+        self.webgpu_layers.remove(&layer_id);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self
+            .shared
+            .cmd_tx
+            .send(HostCmd::DestroyWebXrLayer {
+                layer_id,
+                reply: tx,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
     fn begin_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Option<Frame> {
         let layer_ids: Vec<LayerId> = layers.iter().map(|&(_, id)| id).collect();
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -500,14 +540,67 @@ impl DeviceAPI for OpenXrShellDevice {
             }
         }
 
-        let sub_images = match self.layer_manager.begin_frame(layers) {
-            Ok(sub_images) => sub_images,
-            Err(e) => {
-                error!("[xr-shell] LayerManager::begin_frame 失敗: {e:?}");
-                self.detach();
-                return None;
-            },
+        let webgl_layers: Vec<(ContextId, LayerId)> = layers
+            .iter()
+            .copied()
+            .filter(|&(_, id)| !self.webgpu_layers.contains_key(&id))
+            .collect();
+        let mut webgl_sub_images = if webgl_layers.is_empty() {
+            Vec::new()
+        } else {
+            match self.layer_manager.begin_frame(&webgl_layers) {
+                Ok(sub_images) => sub_images,
+                Err(e) => {
+                    error!("[xr-shell] LayerManager::begin_frame 失敗: {e:?}");
+                    self.detach();
+                    return None;
+                },
+            }
         };
+        let mut webgl_iter = webgl_sub_images.drain(..);
+        let mut sub_images = Vec::with_capacity(layers.len());
+        for &(_, layer_id) in layers {
+            if let Some(init) = self.webgpu_layers.get(&layer_id) {
+                let view_sub_images = if init.array_layers >= 2 {
+                    (0..2)
+                        .map(|eye| SubImage {
+                            color_texture: None,
+                            depth_stencil_texture: None,
+                            texture_array_index: Some(eye as u32),
+                            viewport: Rect::new(
+                                Point2D::zero(),
+                                Size2D::new(init.width as i32, init.height as i32),
+                            ),
+                        })
+                        .collect()
+                } else {
+                    let half_w = (init.width / 2).max(1) as i32;
+                    let right_w = (init.width as i32 - half_w).max(1);
+                    let h = init.height as i32;
+                    vec![
+                        SubImage {
+                            color_texture: None,
+                            depth_stencil_texture: None,
+                            texture_array_index: None,
+                            viewport: Rect::new(Point2D::zero(), Size2D::new(half_w, h)),
+                        },
+                        SubImage {
+                            color_texture: None,
+                            depth_stencil_texture: None,
+                            texture_array_index: None,
+                            viewport: Rect::new(Point2D::new(half_w, 0), Size2D::new(right_w, h)),
+                        },
+                    ]
+                };
+                sub_images.push(SubImages {
+                    layer_id,
+                    sub_image: None,
+                    view_sub_images,
+                });
+            } else if let Some(si) = webgl_iter.next() {
+                sub_images.push(si);
+            }
+        }
 
         let frame = Frame {
             pose: Some(ViewerPose {
@@ -538,8 +631,15 @@ impl DeviceAPI for OpenXrShellDevice {
     }
 
     fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) {
-        if let Err(e) = self.layer_manager.end_frame(layers) {
-            error!("[xr-shell] LayerManager::end_frame 失敗: {e:?}");
+        let webgl_layers: Vec<(ContextId, LayerId)> = layers
+            .iter()
+            .copied()
+            .filter(|&(_, id)| !self.webgpu_layers.contains_key(&id))
+            .collect();
+        if !webgl_layers.is_empty() {
+            if let Err(e) = self.layer_manager.end_frame(&webgl_layers) {
+                error!("[xr-shell] LayerManager::end_frame 失敗: {e:?}");
+            }
         }
         let layer_ids: Vec<LayerId> = layers.iter().map(|&(_, id)| id).collect();
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -671,6 +771,18 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrShellLayerManager {
             )));
         }
 
+        let dmabuf = match graphics_egl::export_dmabuf_from_egl_image(egl, display, egl_image) {
+            Ok(dmabuf) => dmabuf,
+            Err(e) => {
+                // SAFETY: エクスポート失敗時はこのスレッドで作成した EGLImage とテクスチャを解放する。
+                unsafe {
+                    (egl.destroy_image_khr)(display, egl_image);
+                    gl.delete_texture(page_texture);
+                }
+                return Err(e);
+            },
+        };
+
         let layer_id = LayerId::default();
         let (tx, rx) = crossbeam_channel::bounded(1);
         if self
@@ -679,7 +791,7 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrShellLayerManager {
                 layer_id,
                 width: texture_size.width,
                 height: texture_size.height,
-                egl_image: SendEglImage(egl_image),
+                dmabuf,
                 reply: tx,
             })
             .is_err()
@@ -868,12 +980,18 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrShellLayerManager {
     }
 }
 
+/// WebXR レイヤーの描画ソース種別。
+enum HostLayerSource {
+    WebGlDmaBuf(ImportedDmaBufImage),
+    WebGpuOpaqueFd(ExportedOpaqueImage),
+}
+
 /// ホストスレッド側の WebXR レイヤー資源。
 struct HostWebXrLayer {
-    swapchain: Swapchain<Backend>,
-    session_texture: gl::NativeTexture,
-    read_framebuffer: gl::NativeFramebuffer,
-    draw_framebuffers: Vec<gl::NativeFramebuffer>,
+    swapchain: Swapchain<Vulkan>,
+    images: Vec<u64>,
+    format: vk::Format,
+    source: HostLayerSource,
     width: i32,
     height: i32,
     acquired: Option<u32>,
@@ -881,26 +999,24 @@ struct HostWebXrLayer {
 }
 
 impl HostWebXrLayer {
-    fn destroy(mut self, gl: &gl::Context) {
+    fn destroy(mut self, vk: &VulkanContext) {
         if self.waited {
             let _ = self.swapchain.release_image();
             self.waited = false;
         }
-        // SAFETY: ホストスレッドの GL コンテキストが current である。
-        unsafe {
-            gl.delete_framebuffer(self.read_framebuffer);
-            for fb in &self.draw_framebuffers {
-                gl.delete_framebuffer(*fb);
-            }
-            gl.delete_texture(self.session_texture);
+        drop(self.swapchain);
+        match self.source {
+            HostLayerSource::WebGlDmaBuf(dmabuf) => dmabuf.destroy(vk),
+            HostLayerSource::WebGpuOpaqueFd(exported) => exported.destroy(vk),
         }
     }
 }
 
 /// 2D パネル用スワップチェーン資源。
 struct QuadSwapchain {
-    swapchain: Swapchain<Backend>,
-    images: Vec<u32>,
+    swapchain: Swapchain<Vulkan>,
+    images: Vec<u64>,
+    format: vk::Format,
     width: u32,
     height: u32,
     has_image: bool,
@@ -908,6 +1024,7 @@ struct QuadSwapchain {
 
 /// WebXR 動作中のホスト側状態。
 struct WebXrHostState {
+    is_webgpu: bool,
     layers: HashMap<LayerId, HostWebXrLayer>,
     frame_in_progress: bool,
     current_frame_state: Option<FrameState>,
@@ -920,8 +1037,9 @@ struct WebXrHostState {
 }
 
 impl WebXrHostState {
-    fn new() -> Self {
+    fn new(is_webgpu: bool) -> Self {
         Self {
+            is_webgpu,
             layers: HashMap::new(),
             frame_in_progress: false,
             current_frame_state: None,
@@ -941,25 +1059,26 @@ enum ShellMode {
 }
 
 struct OpenXrShellHost {
-    instance: Instance,
-    session: Session<Backend>,
-    frame_waiter: FrameWaiter,
-    frame_stream: FrameStream<Backend>,
-    local_space: Space,
-    viewer_space: Space,
-    gl: Rc<gl::Context>,
-    _action_set: ActionSet,
-    right_hand: OpenXRInput,
+    // 2D / WebXR スワップチェーンと OpenXR 資源は `vk` より先に Drop する必要がある。
+    quad_swapchain: Option<QuadSwapchain>,
+    mode: ShellMode,
     left_hand: OpenXRInput,
+    right_hand: OpenXRInput,
+    _action_set: ActionSet,
+    viewer_space: Space,
+    local_space: Space,
+    frame_stream: FrameStream<Vulkan>,
+    frame_waiter: FrameWaiter,
+    session: Session<Vulkan>,
+    instance: Instance,
+    vk: VulkanContext,
     left_view: ViewInfo<LeftEye>,
     right_view: ViewInfo<RightEye>,
     primary_blend_mode: EnvironmentBlendMode,
     supports_mutable_fov: bool,
     stopped: bool,
     session_state: SessionState,
-    mode: ShellMode,
     // 2D モード用状態
-    quad_swapchain: Option<QuadSwapchain>,
     last_browser_frame: Option<BrowserFrame>,
     panel_pose: Posef,
     panel_size: Extent2Df,
@@ -977,7 +1096,6 @@ struct OpenXrShellHost {
 }
 
 fn host_thread_main(
-    connection: surfman::Connection,
     app_info: AppInfo,
     cmd_rx: Receiver<HostCmd>,
     event_tx: Sender<OpenXrShellEvent>,
@@ -986,7 +1104,6 @@ fn host_thread_main(
     init_tx: Sender<Result<(), String>>,
 ) {
     let mut host = match OpenXrShellHost::initialize(
-        connection,
         app_info,
         cmd_rx,
         event_tx,
@@ -999,37 +1116,22 @@ fn host_thread_main(
         },
         Err(err) => {
             let _ = init_tx.send(Err(err));
-            graphics_egl::set_thread_session(None);
             return;
         },
     };
 
     host.run();
-    // `XrSession` 等の OpenXR 資源を先に解放してから `EglSession` を破棄する。
     drop(host);
-    graphics_egl::set_thread_session(None);
 }
 
 impl OpenXrShellHost {
     fn initialize(
-        connection: surfman::Connection,
         app_info: AppInfo,
         cmd_rx: Receiver<HostCmd>,
         event_tx: Sender<OpenXrShellEvent>,
         on_event: Box<dyn Fn() + Send + Sync>,
         shared: Arc<ShellShared>,
     ) -> Result<Self, String> {
-        let egl = graphics_egl::egl().map_err(|e| format!("{e:?}"))?;
-        let adapter = connection
-            .create_adapter()
-            .map_err(|e| format!("surfman create_adapter 失敗: {e:?}"))?;
-        let device = connection
-            .create_device(&adapter)
-            .map_err(|e| format!("surfman create_device 失敗: {e:?}"))?;
-        let egl_session = graphics_egl::create_session_context(egl, Rc::new(device))
-            .map_err(|e| format!("{e:?}"))?;
-        egl_session.make_current().map_err(|e| format!("{e:?}"))?;
-
         let CreatedInstance {
             instance,
             supports_hands,
@@ -1037,29 +1139,20 @@ impl OpenXrShellHost {
             supports_mutable_fov,
             supported_interaction_profiles,
             ..
-        } = create_instance(true, false, false, &app_info)?;
+        } = create_vulkan_instance(true, &app_info)?;
 
         shared
             .supports_hands
             .store(supports_hands, Ordering::Release);
 
-        graphics_egl::request_graphics_requirements(&instance, system, egl_session.api());
-        let config =
-            graphics_egl::query_config(egl, egl_session.display(), egl_session.egl_context())
-                .map_err(|e| format!("{e:?}"))?;
-        let info = EglSessionCreateInfo {
-            get_proc_address: egl.get_proc_address,
-            display: egl_session.display(),
-            config,
-            context: egl_session.egl_context(),
-        };
-        let gl = egl_session.gl().clone();
-        graphics_egl::set_thread_session(Some(egl_session));
+        let vk = VulkanContext::new(&instance, system)?;
+        *shared.vulkan_device_uuid.lock().unwrap() = Some(vk.device_uuid);
 
-        // SAFETY: `info` は同一スレッドで current にした有効な EGLDisplay/Config/Context を指す。
+        let info = vk.session_create_info();
+        // SAFETY: `info` は上で構築した有効な Vulkan インスタンス・デバイス・キューを指す。
         let (session, frame_waiter, frame_stream) =
-            unsafe { instance.create_session::<Backend>(system, &info) }
-                .map_err(|e| format!("Instance::create_session (EGL) 失敗: {e:?}"))?;
+            unsafe { instance.create_session::<Vulkan>(system, &info) }
+                .map_err(|e| format!("Instance::create_session (Vulkan) 失敗: {e:?}"))?;
 
         // ランタイムが READY になるまで最大 5 秒待つ（即時 begin 拒否対策）。
         let mut ready = false;
@@ -1137,37 +1230,39 @@ impl OpenXrShellHost {
         );
 
         info!(
-            "[xr-shell] 常駐 OpenXR セッションを開始した (view={}x{}, right={}x{})",
+            "[xr-shell] 常駐 OpenXR (Vulkan) セッションを開始した (view={}x{}, right={}x{})",
             left_extent.width, left_extent.height, right_extent.width, right_extent.height
         );
 
         Ok(Self {
-            instance,
-            session,
-            frame_waiter,
-            frame_stream,
-            local_space,
-            viewer_space,
-            gl,
-            _action_set: action_set,
-            right_hand,
+            quad_swapchain: None,
+            mode: ShellMode::Browser2D,
             left_hand,
+            right_hand,
+            _action_set: action_set,
+            viewer_space,
+            local_space,
+            frame_stream,
+            frame_waiter,
+            session,
+            instance,
+            vk,
             left_view: ViewInfo {
                 view: VIEW_INIT,
                 extent: left_extent,
                 cached_projection: Transform3D::identity(),
+                zero_to_one: false,
             },
             right_view: ViewInfo {
                 view: VIEW_INIT,
                 extent: right_extent,
                 cached_projection: Transform3D::identity(),
+                zero_to_one: false,
             },
             primary_blend_mode,
             supports_mutable_fov,
             stopped: false,
             session_state: initial_state,
-            mode: ShellMode::Browser2D,
-            quad_swapchain: None,
             last_browser_frame: None,
             panel_pose: Posef {
                 orientation: Quaternionf {
@@ -1250,8 +1345,8 @@ impl OpenXrShellHost {
     fn step_browser_2d(&mut self) -> bool {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
-                HostCmd::AttachWebXr { reply } => {
-                    let info = self.attach_webxr();
+                HostCmd::AttachWebXr { is_webgpu, reply } => {
+                    let info = self.attach_webxr(is_webgpu);
                     let ok = info.is_ok();
                     let _ = reply.send(info);
                     if ok {
@@ -1269,6 +1364,9 @@ impl OpenXrShellHost {
                     let _ = reply.send(());
                 },
                 HostCmd::CreateWebXrLayer { reply, .. } => {
+                    let _ = reply.send(Err(Error::NoMatchingDevice));
+                },
+                HostCmd::CreateWebGpuLayer { reply, .. } => {
                     let _ = reply.send(Err(Error::NoMatchingDevice));
                 },
                 HostCmd::BeginWebXrFrame { reply, .. } => {
@@ -1376,7 +1474,7 @@ impl OpenXrShellHost {
                         )
                         .pose(self.panel_pose)
                         .size(self.panel_size);
-                    let base: &CompositionLayerBase<Backend> = &layer;
+                    let base: &CompositionLayerBase<Vulkan> = &layer;
                     self.frame_stream.end(
                         frame_state.predicted_display_time,
                         self.primary_blend_mode,
@@ -1508,13 +1606,20 @@ impl OpenXrShellHost {
                 .session
                 .enumerate_swapchain_formats()
                 .map_err(|e| format!("enumerate_swapchain_formats: {e:?}"))?;
-            let format = GraphicsProvider::pick_format(&formats);
+            let format = VulkanContext::pick_swapchain_format(&formats)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut usage_flags = SwapchainUsageFlags::COLOR_ATTACHMENT
+                | SwapchainUsageFlags::TRANSFER_DST
+                | SwapchainUsageFlags::SAMPLED;
+            if graphics_egl::copy_diag_enabled() {
+                usage_flags |= SwapchainUsageFlags::TRANSFER_SRC;
+            }
             let swapchain = self
                 .session
                 .create_swapchain(&SwapchainCreateInfo {
                     create_flags: SwapchainCreateFlags::EMPTY,
-                    usage_flags: SwapchainUsageFlags::COLOR_ATTACHMENT | SwapchainUsageFlags::SAMPLED,
-                    format,
+                    usage_flags,
+                    format: format.as_raw() as u32,
                     sample_count: 1,
                     width,
                     height,
@@ -1527,12 +1632,14 @@ impl OpenXrShellHost {
                 .enumerate_images()
                 .map_err(|e| format!("enumerate_images(2D): {e:?}"))?;
             info!(
-                "[xr-shell] 2D Quad スワップチェーンを作成 ({width}x{height}, 画像 {} 枚)",
+                "[xr-shell] 2D Quad スワップチェーンを作成 ({width}x{height}, format={}, 画像 {} 枚)",
+                format.as_raw(),
                 images.len()
             );
             self.quad_swapchain = Some(QuadSwapchain {
                 swapchain,
                 images,
+                format,
                 width,
                 height,
                 has_image: false,
@@ -1555,40 +1662,41 @@ impl OpenXrShellHost {
             return Err(format!("wait_image(2D): {e:?}"));
         }
 
-        let tex_name = *quad
+        let swapchain_image = *quad
             .images
             .get(idx as usize)
             .ok_or_else(|| format!("2D スワップチェーン画像範囲外: {idx}"))?;
-        let gl_tex = NonZeroU32::new(tex_name)
-            .map(gl::NativeTexture)
-            .ok_or_else(|| String::from("2D スワップチェーン画像名が 0"))?;
+        let quad_format = quad.format;
 
-        let flipped = prepare_quad_pixels(rgba, width, height, cursor);
-
-        // SAFETY: ホストスレッドの GL コンテキストが current であり、`gl_tex` は有効な
-        // `GL_RGBA8` スワップチェーンテクスチャである。
-        unsafe {
-            self.gl.bind_texture(gl::TEXTURE_2D, Some(gl_tex));
-            self.gl.tex_sub_image_2d(
-                gl::TEXTURE_2D,
-                0,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                gl::RGBA,
-                gl::UNSIGNED_BYTE,
-                PixelUnpackData::Slice(Some(&flipped)),
-            );
-            self.gl.bind_texture(gl::TEXTURE_2D, None);
-            self.gl.finish();
+        let pixels = prepare_quad_pixels(rgba, width, height, cursor);
+        if let Err(e) = self.vk.upload_rgba_to_swapchain_image(
+            swapchain_image,
+            quad_format,
+            width,
+            height,
+            &pixels,
+        ) {
+            let _ = self
+                .quad_swapchain
+                .as_mut()
+                .expect("存在")
+                .swapchain
+                .release_image();
+            return Err(e);
         }
 
         if graphics_egl::copy_diag_enabled() && self.diag_2d_count < DIAG_LIMIT {
             self.diag_2d_count += 1;
-            log_2d_texture_pixels(&self.gl, gl_tex, width as i32, height as i32);
+            log_2d_texture_pixels(
+                &mut self.vk,
+                swapchain_image,
+                quad_format,
+                width as i32,
+                height as i32,
+            );
         }
 
+        let quad = self.quad_swapchain.as_mut().expect("存在");
         quad.swapchain
             .release_image()
             .map_err(|e| format!("release_image(2D): {e:?}"))?;
@@ -1596,14 +1704,14 @@ impl OpenXrShellHost {
         Ok(())
     }
 
-    fn attach_webxr(&mut self) -> Result<AttachInfo, Error> {
+    fn attach_webxr(&mut self, is_webgpu: bool) -> Result<AttachInfo, Error> {
         if matches!(self.mode, ShellMode::WebXr(_)) {
             return Err(Error::NoMatchingDevice);
         }
-        self.mode = ShellMode::WebXr(WebXrHostState::new());
+        self.mode = ShellMode::WebXr(WebXrHostState::new(is_webgpu));
         self.shared.webxr_active.store(true, Ordering::Release);
         self.emit_event(OpenXrShellEvent::ModeChanged { webxr_active: true });
-        info!("[xr-shell] モード切替: 2D -> WebXR");
+        info!("[xr-shell] モード切替: 2D -> WebXR (webgpu={is_webgpu})");
         Ok(AttachInfo {
             viewports: self.viewports(),
             primary_blend_mode: self.primary_blend_mode,
@@ -1639,7 +1747,7 @@ impl OpenXrShellHost {
             webxr.frame_in_progress = false;
         }
         for (_, layer) in webxr.layers.drain() {
-            layer.destroy(&self.gl);
+            layer.destroy(&self.vk);
         }
         self.diag_2d_count = 0;
         self.shared.webxr_active.store(false, Ordering::Release);
@@ -1660,7 +1768,7 @@ impl OpenXrShellHost {
 
     fn handle_webxr_cmd(&mut self, cmd: HostCmd) -> bool {
         match cmd {
-            HostCmd::AttachWebXr { reply } => {
+            HostCmd::AttachWebXr { reply, .. } => {
                 let _ = reply.send(Err(Error::NoMatchingDevice));
                 true
             },
@@ -1677,17 +1785,22 @@ impl OpenXrShellHost {
                 layer_id,
                 width,
                 height,
-                egl_image,
+                dmabuf,
                 reply,
             } => {
-                let res = self.create_webxr_layer(layer_id, width, height, egl_image);
+                let res = self.create_webxr_layer(layer_id, width, height, dmabuf);
+                let _ = reply.send(res);
+                true
+            },
+            HostCmd::CreateWebGpuLayer { init, reply } => {
+                let res = self.create_webgpu_layer(init);
                 let _ = reply.send(res);
                 true
             },
             HostCmd::DestroyWebXrLayer { layer_id, reply } => {
                 if let ShellMode::WebXr(ref mut webxr) = self.mode {
                     if let Some(layer) = webxr.layers.remove(&layer_id) {
-                        layer.destroy(&self.gl);
+                        layer.destroy(&self.vk);
                     }
                 }
                 let _ = reply.send(());
@@ -1787,27 +1900,26 @@ impl OpenXrShellHost {
         true
     }
 
-    fn create_webxr_layer(
-        &mut self,
-        layer_id: LayerId,
-        width: i32,
-        height: i32,
-        egl_image: SendEglImage,
-    ) -> Result<(), Error> {
-        let egl = graphics_egl::egl()?;
-        let formats = self
-            .session
-            .enumerate_swapchain_formats()
-            .map_err(|e| Error::BackendSpecific(format!("enumerate_swapchain_formats: {e:?}")))?;
-        let format = GraphicsProvider::pick_format(&formats);
+    fn create_webxr_swapchain(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<(Swapchain<Vulkan>, Vec<u64>), Error> {
+        let mut usage_flags = SwapchainUsageFlags::COLOR_ATTACHMENT
+            | SwapchainUsageFlags::TRANSFER_DST
+            | SwapchainUsageFlags::SAMPLED;
+        if graphics_egl::copy_diag_enabled() {
+            usage_flags |= SwapchainUsageFlags::TRANSFER_SRC;
+        }
         let swapchain = self
             .session
             .create_swapchain(&SwapchainCreateInfo {
                 create_flags: SwapchainCreateFlags::EMPTY,
-                usage_flags: SwapchainUsageFlags::COLOR_ATTACHMENT | SwapchainUsageFlags::SAMPLED,
-                width: width as u32,
-                height: height as u32,
-                format,
+                usage_flags,
+                width,
+                height,
+                format: format.as_raw() as u32,
                 sample_count: 1,
                 face_count: 1,
                 array_size: 1,
@@ -1817,26 +1929,44 @@ impl OpenXrShellHost {
         let images = swapchain
             .enumerate_images()
             .map_err(|e| Error::BackendSpecific(format!("enumerate_images(WebXR): {e:?}")))?;
+        Ok((swapchain, images))
+    }
 
-        // SAFETY: ホストスレッドの GL コンテキストが current であり、`egl_image` と
-        // `images` は同じ `EGLDisplay` に属する有効な資源である。
-        let (session_texture, read_framebuffer, draw_framebuffers) =
-            unsafe { graphics_egl::create_session_side(egl, &self.gl, egl_image.0, &images)? };
+    fn create_webxr_layer(
+        &mut self,
+        layer_id: LayerId,
+        width: i32,
+        height: i32,
+        dmabuf: DmaBufExport,
+    ) -> Result<(), Error> {
+        let formats = self
+            .session
+            .enumerate_swapchain_formats()
+            .map_err(|e| Error::BackendSpecific(format!("enumerate_swapchain_formats: {e:?}")))?;
+        let format = VulkanContext::pick_swapchain_format(&formats)?;
+        let (swapchain, images) =
+            self.create_webxr_swapchain(width as u32, height as u32, format)?;
+
+        let imported = self
+            .vk
+            .import_dmabuf_image(dmabuf, width, height, format)?;
 
         let ShellMode::WebXr(ref mut webxr) = self.mode else {
+            imported.destroy(&self.vk);
             return Err(Error::NoMatchingDevice);
         };
         info!(
-            "[xr-shell] WebXR レイヤーを作成 ({width}x{height}, スワップチェーン画像 {} 枚)",
+            "[xr-shell] WebXR (WebGL DMA-BUF) レイヤーを作成 ({width}x{height}, format={}, スワップチェーン画像 {} 枚)",
+            format.as_raw(),
             images.len()
         );
         webxr.layers.insert(
             layer_id,
             HostWebXrLayer {
                 swapchain,
-                session_texture,
-                read_framebuffer,
-                draw_framebuffers,
+                images,
+                format,
+                source: HostLayerSource::WebGlDmaBuf(imported),
                 width,
                 height,
                 acquired: None,
@@ -1844,6 +1974,78 @@ impl OpenXrShellHost {
             },
         );
         Ok(())
+    }
+
+    fn create_webgpu_layer(&mut self, init: WebGpuLayerInit) -> Result<WebGpuLayerExport, Error> {
+        if !matches!(self.mode, ShellMode::WebXr(_)) {
+            return Err(Error::NoMatchingDevice);
+        }
+        let formats = self
+            .session
+            .enumerate_swapchain_formats()
+            .map_err(|e| Error::BackendSpecific(format!("enumerate_swapchain_formats: {e:?}")))?;
+        let format = VulkanContext::pick_webgpu_swapchain_format(&formats, init.color_format)?;
+        let swapchain_w = (self.left_view.extent.width + self.right_view.extent.width).max(1) as u32;
+        let swapchain_h = self
+            .left_view
+            .extent
+            .height
+            .max(self.right_view.extent.height)
+            .max(1) as u32;
+        let (swapchain, images) = self.create_webxr_swapchain(swapchain_w, swapchain_h, format)?;
+
+        let (exported, fd) = self.vk.create_exportable_opaque_image(
+            init.width,
+            init.height,
+            init.array_layers,
+            init.color_format,
+            init.usage,
+        )?;
+        let allocation_size = exported.allocation_size;
+        let memory_type_bits = exported.memory_type_bits;
+
+        let ShellMode::WebXr(ref mut webxr) = self.mode else {
+            use std::os::unix::io::{FromRawFd, OwnedFd};
+            // SAFETY: 未所有の FD をここで閉じる。
+            let _ = unsafe { OwnedFd::from_raw_fd(fd) };
+            exported.destroy(&self.vk);
+            return Err(Error::NoMatchingDevice);
+        };
+
+        let layer_id = LayerId::default();
+        info!(
+            "[xr-shell] WebXR (WebGPU OpaqueFD) レイヤーを作成 ({}x{}x{}, swapchain={}x{}, format={}, スワップチェーン画像 {} 枚)",
+            init.width,
+            init.height,
+            init.array_layers,
+            swapchain_w,
+            swapchain_h,
+            format.as_raw(),
+            images.len()
+        );
+        webxr.layers.insert(
+            layer_id,
+            HostWebXrLayer {
+                swapchain,
+                images,
+                format,
+                source: HostLayerSource::WebGpuOpaqueFd(exported),
+                width: swapchain_w as i32,
+                height: swapchain_h as i32,
+                acquired: None,
+                waited: false,
+            },
+        );
+
+        Ok(WebGpuLayerExport {
+            layer_id,
+            color_opaque_fd: fd,
+            allocation_size,
+            memory_type_bits,
+            width: init.width,
+            height: init.height,
+            array_layers: init.array_layers,
+        })
     }
 
     fn begin_webxr_frame(
@@ -1901,8 +2103,11 @@ impl OpenXrShellHost {
                 std::mem::swap(&mut v.fov.angle_up, &mut v.fov.angle_down);
             });
         }
-        self.left_view.set_view(views[0], clip_planes);
-        self.right_view.set_view(views[1], clip_planes);
+        let is_webgpu = matches!(self.mode, ShellMode::WebXr(ref webxr) if webxr.is_webgpu);
+        self.left_view
+            .set_view_with_depth_range(views[0], clip_planes, is_webgpu);
+        self.right_view
+            .set_view_with_depth_range(views[1], clip_planes, is_webgpu);
 
         let viewer_loc = self
             .viewer_space
@@ -2012,6 +2217,15 @@ impl OpenXrShellHost {
             return Ok(());
         };
 
+        let left_extent = (
+            self.left_view.extent.width.max(1) as u32,
+            self.left_view.extent.height.max(1) as u32,
+        );
+        let right_extent = (
+            self.right_view.extent.width.max(1) as u32,
+            self.right_view.extent.height.max(1) as u32,
+        );
+
         for &layer_id in layer_ids {
             let Some(layer) = webxr.layers.get_mut(&layer_id) else {
                 continue;
@@ -2019,32 +2233,35 @@ impl OpenXrShellHost {
             let Some(idx) = layer.acquired.take() else {
                 continue;
             };
-            if let Some(&draw_fb) = layer.draw_framebuffers.get(idx as usize) {
-                // SAFETY: ホストスレッドの GL コンテキストが current であり、
-                // `read_framebuffer` と `draw_fb` は同解像度の有効な FBO である。
-                unsafe {
-                    self.gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(layer.read_framebuffer));
-                    self.gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(draw_fb));
-                    self.gl.disable(gl::SCISSOR_TEST);
-                    self.gl.blit_framebuffer(
-                        0,
-                        0,
+            if let Some(&swapchain_image) = layer.images.get(idx as usize) {
+                let copy_res = match &layer.source {
+                    HostLayerSource::WebGlDmaBuf(dmabuf) => self.vk.blit_webgl_dmabuf_to_swapchain(
+                        dmabuf,
+                        swapchain_image,
                         layer.width,
                         layer.height,
-                        0,
-                        0,
-                        layer.width,
-                        layer.height,
-                        gl::COLOR_BUFFER_BIT,
-                        gl::NEAREST,
-                    );
-                    self.gl.bind_framebuffer(gl::READ_FRAMEBUFFER, None);
-                    self.gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, None);
-                    self.gl.finish();
-                }
-                if diag_enabled && webxr.diag_count < DIAG_LIMIT {
+                    ),
+                    HostLayerSource::WebGpuOpaqueFd(exported) => {
+                        self.vk.copy_webgpu_layer_to_swapchain(
+                            exported,
+                            swapchain_image,
+                            layer.format,
+                            left_extent,
+                            right_extent,
+                        )
+                    },
+                };
+                if let Err(e) = copy_res {
+                    error!("[xr-shell] WebXR スワップチェーン転送失敗: {e}");
+                } else if diag_enabled && webxr.diag_count < DIAG_LIMIT {
                     webxr.diag_count += 1;
-                    log_webxr_swapchain_pixels(&self.gl, draw_fb, layer.width, layer.height);
+                    log_webxr_swapchain_pixels(
+                        &mut self.vk,
+                        swapchain_image,
+                        layer.format,
+                        layer.width,
+                        layer.height,
+                    );
                 }
             }
             if layer.waited {
@@ -2068,7 +2285,7 @@ impl OpenXrShellHost {
             std::mem::swap(&mut r_fov.angle_up, &mut l_fov.angle_down);
         }
 
-        let primary_views: Vec<[CompositionLayerProjectionView<'_, Backend>; 2]> = layer_ids
+        let primary_views: Vec<[CompositionLayerProjectionView<'_, Vulkan>; 2]> = layer_ids
             .iter()
             .filter_map(|id| {
                 let layer = webxr.layers.get(id)?;
@@ -2095,7 +2312,7 @@ impl OpenXrShellHost {
             })
             .collect();
 
-        let primary_layers: Vec<CompositionLayerProjection<'_, Backend>> = primary_views
+        let primary_layers: Vec<CompositionLayerProjection<'_, Vulkan>> = primary_views
             .iter()
             .map(|views| {
                 CompositionLayerProjection::new()
@@ -2105,7 +2322,7 @@ impl OpenXrShellHost {
             })
             .collect();
 
-        let base_layers: Vec<&CompositionLayerBase<'_, Backend>> =
+        let base_layers: Vec<&CompositionLayerBase<'_, Vulkan>> =
             primary_layers.iter().map(|l| l.deref()).collect();
 
         let res = self
@@ -2351,7 +2568,7 @@ fn intersect_ray_with_quad(
     }
 }
 
-/// top-down RGBA8 画像を OpenGL テクスチャ向けの bottom-up へ反転し、必要ならカーソルを重ねる。
+/// top-down RGBA8 画像を必要ならカーソルを重ねて返す（OpenXR Vulkan は top-down）。
 fn prepare_quad_pixels(
     rgba: &[u8],
     width: u32,
@@ -2359,21 +2576,11 @@ fn prepare_quad_pixels(
     cursor: Option<QuadCursor>,
 ) -> Vec<u8> {
     let w = width as usize;
-    let h = height as usize;
-    let row_bytes = w * 4;
-    let mut out = vec![0u8; row_bytes * h];
-    for src_y in 0..h {
-        let dst_y = h - 1 - src_y;
-        let src_off = src_y * row_bytes;
-        let dst_off = dst_y * row_bytes;
-        out[dst_off..dst_off + row_bytes].copy_from_slice(&rgba[src_off..src_off + row_bytes]);
-    }
+    let mut out = rgba.to_vec();
 
     if let Some(cursor) = cursor {
         let cx = ((cursor.u.clamp(0.0, 1.0) * width as f32) as i32).clamp(0, width as i32 - 1);
-        // top-down の v=0（上）は bottom-up の y=height-1 に対応する。
-        let cy = (((1.0 - cursor.v.clamp(0.0, 1.0)) * height as f32) as i32)
-            .clamp(0, height as i32 - 1);
+        let cy = ((cursor.v.clamp(0.0, 1.0) * height as f32) as i32).clamp(0, height as i32 - 1);
         let outer_r2 = CURSOR_RADIUS_PX * CURSOR_RADIUS_PX;
         let inner_r2 = (CURSOR_RADIUS_PX - 2) * (CURSOR_RADIUS_PX - 2);
         let fill_color = if cursor.pressed {
@@ -2408,78 +2615,46 @@ fn prepare_quad_pixels(
 }
 
 /// 2D Quad スワップチェーンテクスチャの上端・中央・下端画素をログに出す（`XR_COPY_DIAG` 用）。
-fn log_2d_texture_pixels(gl: &gl::Context, tex: gl::NativeTexture, width: i32, height: i32) {
-    // SAFETY: ホストスレッドの GL コンテキストが current である。
-    unsafe {
-        let Ok(fbo) = gl.create_framebuffer() else {
-            return;
-        };
-        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(fbo));
-        gl.framebuffer_texture_2d(
-            gl::READ_FRAMEBUFFER,
-            gl::COLOR_ATTACHMENT0,
-            gl::TEXTURE_2D,
-            Some(tex),
-            0,
-        );
-        if gl.check_framebuffer_status(gl::READ_FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE {
-            let read = |x: i32, y: i32| -> [u8; 4] {
-                let mut px = [0u8; 4];
-                gl.read_pixels(
-                    x.clamp(0, width - 1),
-                    y.clamp(0, height - 1),
-                    1,
-                    1,
-                    gl::RGBA,
-                    gl::UNSIGNED_BYTE,
-                    gl::PixelPackData::Slice(Some(&mut px)),
-                );
-                px
-            };
-            let cx = width / 2;
-            let top = read(cx, height - 4);
-            let center = read(cx, height / 2);
-            let bottom = read(cx, 4);
-            info!(
-                "[xr-shell-diag] mode=2d {width}x{height} top={top:?} center={center:?} bottom={bottom:?}"
-            );
-        }
-        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, None);
-        gl.delete_framebuffer(fbo);
-    }
-}
-
-/// WebXR スワップチェーン描画先 FBO の左端・中央・右端画素をログに出す（`XR_COPY_DIAG` 用）。
-fn log_webxr_swapchain_pixels(
-    gl: &gl::Context,
-    fbo: gl::NativeFramebuffer,
+fn log_2d_texture_pixels(
+    vk: &mut VulkanContext,
+    swapchain_image: u64,
+    format: vk::Format,
     width: i32,
     height: i32,
 ) {
-    let y = height / 2;
-    // SAFETY: ホストスレッドの GL コンテキストが current であり、`fbo` は有効。
-    unsafe {
-        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(fbo));
-        let read = |x: i32| -> [u8; 4] {
-            let mut px = [0u8; 4];
-            gl.read_pixels(
-                x.clamp(0, width - 1),
-                y.clamp(0, height - 1),
-                1,
-                1,
-                gl::RGBA,
-                gl::UNSIGNED_BYTE,
-                gl::PixelPackData::Slice(Some(&mut px)),
-            );
-            px
-        };
-        let left = read(2);
-        let center = read(width / 2);
-        let right = read(width - 3);
-        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, None);
-        info!(
+    let cx = (width / 2).clamp(0, width - 1);
+    let points = [
+        (cx, 4.clamp(0, height - 1)),
+        (cx, (height / 2).clamp(0, height - 1)),
+        (cx, (height - 4).clamp(0, height - 1)),
+    ];
+    match vk.readback_three_pixels(swapchain_image, format, points) {
+        Ok([top, center, bottom]) => info!(
+            "[xr-shell-diag] mode=2d {width}x{height} top={top:?} center={center:?} bottom={bottom:?}"
+        ),
+        Err(e) => warn!("[xr-shell-diag] mode=2d 読み戻し失敗: {e}"),
+    }
+}
+
+/// WebXR スワップチェーン画像の左端・中央・右端画素をログに出す（`XR_COPY_DIAG` 用）。
+fn log_webxr_swapchain_pixels(
+    vk: &mut VulkanContext,
+    swapchain_image: u64,
+    format: vk::Format,
+    width: i32,
+    height: i32,
+) {
+    let y = (height / 2).clamp(0, height - 1);
+    let points = [
+        (2.clamp(0, width - 1), y),
+        ((width / 2).clamp(0, width - 1), y),
+        ((width - 3).clamp(0, width - 1), y),
+    ];
+    match vk.readback_three_pixels(swapchain_image, format, points) {
+        Ok([left, center, right]) => info!(
             "[xr-shell-diag] mode=webxr {width}x{height} left={left:?} center={center:?} right={right:?}"
-        );
+        ),
+        Err(e) => warn!("[xr-shell-diag] mode=webxr 読み戻し失敗: {e}"),
     }
 }
 
@@ -2587,7 +2762,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_quad_pixels_flips_y_and_draws_cursor_safely() {
+    fn prepare_quad_pixels_top_down_and_draws_cursor_safely() {
         // top-down 4x4: 上2行が赤、下2行が青。
         let w = 4u32;
         let h = 4u32;
@@ -2602,10 +2777,10 @@ mod tests {
             }
         }
         let no_cursor = prepare_quad_pixels(&src, w, h, None);
-        // OpenGL bottom-up では先頭行 (y=0) が青、末尾行 (y=3) が赤になる。
-        assert_eq!(&no_cursor[0..4], &[0, 0, 255, 255]);
+        // Vulkan top-down では先頭行 (y=0) が赤、末尾行 (y=3) が青のまま維持される。
+        assert_eq!(&no_cursor[0..4], &[255, 0, 0, 255]);
         let last_row_off = (3 * w as usize) * 4;
-        assert_eq!(&no_cursor[last_row_off..last_row_off + 4], &[255, 0, 0, 255]);
+        assert_eq!(&no_cursor[last_row_off..last_row_off + 4], &[0, 0, 255, 255]);
 
         // カーソルを左上角 (0, 0) 付近に置いても範囲外アクセスせず描画される。
         let with_cursor = prepare_quad_pixels(
@@ -2619,10 +2794,7 @@ mod tests {
             }),
         );
         assert_eq!(with_cursor.len(), src.len());
-        // v=0 は bottom-up の y=3, u=0 は x=0。中心色 [120, 255, 120, 255] が書かれている。
-        assert_eq!(
-            &with_cursor[last_row_off..last_row_off + 4],
-            &[120, 255, 120, 255]
-        );
+        // v=0 は top-down の y=0, u=0 は x=0。中心色 [120, 255, 120, 255] が書かれている。
+        assert_eq!(&with_cursor[0..4], &[120, 255, 120, 255]);
     }
 }

@@ -15,6 +15,7 @@ use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use crate::{
     ContextId, DeviceAPI, Error, Event, Floor, Frame, FrameUpdateEvent, HitTestId, HitTestSource,
     InputSource, LayerGrandManager, LayerId, LayerInit, Native, Viewport, Viewports,
+    WebGpuLayerExport, WebGpuLayerInit,
 };
 
 // How long to wait for an rAF.
@@ -88,6 +89,8 @@ pub enum EnvironmentBlendMode {
 enum SessionMsg {
     CreateLayer(ContextId, LayerInit, GenericSender<Result<LayerId, Error>>),
     DestroyLayer(ContextId, LayerId),
+    CreateWebGpuLayer(WebGpuLayerInit, GenericSender<Result<WebGpuLayerExport, Error>>),
+    DestroyWebGpuLayer(LayerId),
     SetLayers(Vec<(ContextId, LayerId)>),
     SetEventDest(ProfileGenericCallback<Event>),
     SetFrameDest(ProfileGenericCallback<Frame>),
@@ -185,6 +188,24 @@ impl Session {
         let _ = self
             .sender
             .send(SessionMsg::DestroyLayer(context_id, layer_id));
+    }
+
+    pub fn create_webgpu_layer(&self, init: WebGpuLayerInit) -> Result<WebGpuLayerExport, Error> {
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return Err(Error::CommunicationError);
+        };
+        let _ = self
+            .sender
+            .send(SessionMsg::CreateWebGpuLayer(init, sender));
+        receiver.recv().map_err(|_| Error::CommunicationError)?
+    }
+
+    pub fn destroy_webgpu_layer(&self, layer_id: LayerId) {
+        let _ = self.sender.send(SessionMsg::DestroyWebGpuLayer(layer_id));
+    }
+
+    pub fn has_webgpu_feature(&self) -> bool {
+        self.granted_features.iter().any(|f| f == "webgpu")
     }
 
     pub fn set_layers(&self, layers: Vec<(ContextId, LayerId)>) {
@@ -345,6 +366,14 @@ where
             SessionMsg::DestroyLayer(context_id, layer_id) => {
                 self.layers.retain(|&(_, other_id)| layer_id != other_id);
                 self.device.destroy_layer(context_id, layer_id);
+            },
+            SessionMsg::CreateWebGpuLayer(init, sender) => {
+                let result = self.device.create_webgpu_layer(init);
+                let _ = sender.send(result);
+            },
+            SessionMsg::DestroyWebGpuLayer(layer_id) => {
+                self.layers.retain(|&(_, other_id)| layer_id != other_id);
+                self.device.destroy_webgpu_layer(layer_id);
             },
             SessionMsg::SetLayers(layers) => {
                 self.pending_layers = Some(layers);

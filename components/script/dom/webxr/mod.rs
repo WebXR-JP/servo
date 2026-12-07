@@ -9,6 +9,10 @@ pub(crate) mod xrcompositionlayer;
 pub(crate) mod xrcubelayer;
 pub(crate) mod xrcylinderlayer;
 pub(crate) mod xrequirectlayer;
+#[cfg(feature = "webgpu")]
+pub(crate) mod xrgpubinding;
+#[cfg(feature = "webgpu")]
+pub(crate) mod xrgpusubimage;
 pub(crate) mod xrframe;
 pub(crate) mod xrhand;
 pub(crate) mod xrhittestresult;

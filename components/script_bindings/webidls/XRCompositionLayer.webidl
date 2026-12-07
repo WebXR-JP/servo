@@ -8,15 +8,15 @@
 // https://github.com/servo/servo/issues/27493
 
 // https://immersive-web.github.io/layers/#xrcompositionlayer
-[SecureContext, Exposed=Window, Pref="dom_webxr_layers_enabled"]
+[SecureContext, Exposed=Window, Func="XRCompositionLayer::is_enabled"]
 interface XRCompositionLayer : XRLayer {
-//   readonly attribute XRLayerLayout layout;
-//
-//   attribute boolean blendTextureSourceAlpha;
-//   attribute boolean? chromaticAberrationCorrection;
-//   attribute float? fixedFoveation;
-//
-//   readonly attribute boolean needsRedraw;
-//
-//   void destroy();
+  readonly attribute XRLayerLayout layout;
+
+  attribute boolean blendTextureSourceAlpha;
+//  attribute boolean? chromaticAberrationCorrection;
+  attribute float? fixedFoveation;
+
+  readonly attribute boolean needsRedraw;
+
+  undefined destroy();
 };

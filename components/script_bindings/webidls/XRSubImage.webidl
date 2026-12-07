@@ -5,7 +5,7 @@
 // skip-unless CARGO_FEATURE_WEBXR
 
 // https://immersive-web.github.io/layers/#xrsubimagetype
-[SecureContext, Exposed=Window, Pref="dom_webxr_layers_enabled"]
+[SecureContext, Exposed=Window, Func="XRCompositionLayer::is_enabled"]
 interface XRSubImage {
   [SameObject] readonly attribute XRViewport viewport;
 };

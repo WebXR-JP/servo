@@ -13,6 +13,7 @@ use crate::dom::bindings::root::Dom;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
 use crate::dom::xrframe::XRFrame;
+use crate::dom::xrprojectionlayer::XRProjectionLayer;
 use crate::dom::xrsession::XRSession;
 use crate::dom::xrwebgllayer::XRWebGLLayer;
 
@@ -20,7 +21,7 @@ use crate::dom::xrwebgllayer::XRWebGLLayer;
 pub(crate) struct XRLayer {
     event_target: EventTarget,
     session: Dom<XRSession>,
-    context: Dom<WebGLRenderingContext>,
+    context: Option<Dom<WebGLRenderingContext>>,
     /// If none, the session is inline (the composition disabled flag is true)
     /// and this is a XRWebGLLayer.
     #[no_trace]
@@ -30,13 +31,13 @@ pub(crate) struct XRLayer {
 impl XRLayer {
     pub(crate) fn new_inherited(
         session: &XRSession,
-        context: &WebGLRenderingContext,
+        context: Option<&WebGLRenderingContext>,
         layer_id: Option<LayerId>,
     ) -> XRLayer {
         XRLayer {
             event_target: EventTarget::new_inherited(),
             session: Dom::from_ref(session),
-            context: Dom::from_ref(context),
+            context: context.map(Dom::from_ref),
             layer_id,
         }
     }
@@ -45,12 +46,12 @@ impl XRLayer {
         self.layer_id
     }
 
-    pub(crate) fn context_id(&self) -> WebGLContextId {
-        self.context.context_id()
+    pub(crate) fn context_id(&self) -> Option<WebGLContextId> {
+        self.context.as_ref().map(|c| c.context_id())
     }
 
-    pub(crate) fn context(&self) -> &WebGLRenderingContext {
-        &self.context
+    pub(crate) fn context(&self) -> Option<&WebGLRenderingContext> {
+        self.context.as_deref()
     }
 
     pub(crate) fn session(&self) -> &XRSession {
@@ -58,8 +59,9 @@ impl XRLayer {
     }
 
     pub(crate) fn begin_frame(&self, cx: &mut JSContext, frame: &XRFrame) -> Option<()> {
-        // TODO: Implement this for other layer types
         if let Some(this) = self.downcast::<XRWebGLLayer>() {
+            this.begin_frame(cx, frame)
+        } else if let Some(this) = self.downcast::<XRProjectionLayer>() {
             this.begin_frame(cx, frame)
         } else {
             unimplemented!()
@@ -67,8 +69,9 @@ impl XRLayer {
     }
 
     pub(crate) fn end_frame(&self, frame: &XRFrame) -> Option<()> {
-        // TODO: Implement this for other layer types
         if let Some(this) = self.downcast::<XRWebGLLayer>() {
+            this.end_frame(frame)
+        } else if let Some(this) = self.downcast::<XRProjectionLayer>() {
             this.end_frame(frame)
         } else {
             unimplemented!()

@@ -8,7 +8,10 @@
 // https://github.com/servo/servo/issues/27493
 
 // https://immersive-web.github.io/layers/#xrprojectionlayer
-[SecureContext, Exposed=Window, Pref="dom_webxr_layers_enabled"]
+[SecureContext, Exposed=Window, Func="XRCompositionLayer::is_enabled"]
 interface XRProjectionLayer : XRCompositionLayer {
-//   readonly attribute boolean ignoreDepthValues;
+  readonly attribute unsigned long textureWidth;
+  readonly attribute unsigned long textureHeight;
+  readonly attribute unsigned long textureArrayLength;
+  readonly attribute boolean ignoreDepthValues;
 };

@@ -85,6 +85,7 @@ pub(crate) struct XRSession {
     frame_requested: Cell<bool>,
     pending_render_state: MutNullableDom<XRRenderState>,
     active_render_state: MutDom<XRRenderState>,
+    active_frame: MutNullableDom<XRFrame>,
     /// Cached projection matrix for inline sessions
     #[no_trace]
     inline_projection_matrix: DomRefCell<Transform3D<f32, Viewer, Display>>,
@@ -131,6 +132,7 @@ impl XRSession {
             frame_requested: Cell::new(false),
             pending_render_state: MutNullableDom::new(None),
             active_render_state: MutDom::new(render_state),
+            active_frame: MutNullableDom::new(None),
             inline_projection_matrix: Default::default(),
 
             next_raf_id: Cell::new(0),
@@ -195,6 +197,28 @@ impl XRSession {
         // We do not support creating layers other than projection layers
         // https://github.com/servo/servo/issues/27493
         false
+    }
+
+    pub(crate) fn has_webgpu_feature(&self) -> bool {
+        self.session.borrow().has_webgpu_feature()
+    }
+
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn active_frame(&self) -> Option<DomRoot<XRFrame>> {
+        self.active_frame.get()
+    }
+
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn create_webgpu_layer(
+        &self,
+        init: webxr_api::WebGpuLayerInit,
+    ) -> Result<webxr_api::WebGpuLayerExport, webxr_api::Error> {
+        self.session.borrow_mut().create_webgpu_layer(init)
+    }
+
+    #[cfg(feature = "webgpu")]
+    pub(crate) fn destroy_webgpu_layer(&self, layer_id: webxr_api::LayerId) {
+        self.session.borrow_mut().destroy_webgpu_layer(layer_id);
     }
 
     fn setup_raf_loop(&self) {
@@ -474,6 +498,7 @@ impl XRSession {
         // Step 8-9
         frame.set_active(true);
         frame.set_animation_frame(true);
+        self.active_frame.set(Some(&frame));
 
         // Step 10
         self.apply_frame_updates(&frame);
@@ -497,6 +522,7 @@ impl XRSession {
         self.layers_end_frame(&frame);
 
         // Step 13
+        self.active_frame.set(None);
         frame.set_active(false);
 
         // TODO: how does this fit the webxr spec?
@@ -685,7 +711,9 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
 
         // https://immersive-web.github.io/layers/#updaterenderstatechanges
         // Step 1.
-        if init.baseLayer.is_some() && (self.has_layers_feature() || init.layers.is_some()) {
+        if init.baseLayer.is_some() &&
+            (self.has_layers_feature() || self.has_webgpu_feature() || init.layers.is_some())
+        {
             return Err(Error::NotSupported(None));
         }
 
@@ -724,7 +752,10 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
             let layers = layers
                 .iter()
                 .filter_map(|layer| {
-                    let context_id = WebXRContextId::from(layer.context_id());
+                    let context_id = layer
+                        .context_id()
+                        .map(WebXRContextId::from)
+                        .unwrap_or(WebXRContextId(0));
                     let layer_id = layer.layer_id()?;
                     Some((context_id, layer_id))
                 })

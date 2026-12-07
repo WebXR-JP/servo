@@ -233,3 +233,19 @@ pub enum BufferUpdate {
     Read(GenericSharedMemory),
     Write(GenericSharedMemory, Range<u64>),
 }
+
+static XR_VULKAN_DEVICE_UUID: std::sync::OnceLock<std::sync::Mutex<Option<[u8; 16]>>> =
+    std::sync::OnceLock::new();
+
+/// OpenXR 常駐シェルが確立した物理 GPU の Vulkan `deviceUUID` を登録する。
+pub fn set_xr_vulkan_device_uuid(uuid: Option<[u8; 16]>) {
+    let cell = XR_VULKAN_DEVICE_UUID.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().unwrap() = uuid;
+}
+
+/// 登録済みの OpenXR 物理 GPU `deviceUUID` を返す。
+pub fn xr_vulkan_device_uuid() -> Option<[u8; 16]> {
+    XR_VULKAN_DEVICE_UUID
+        .get()
+        .and_then(|cell| *cell.lock().unwrap())
+}

@@ -2928,6 +2928,10 @@ where
                     warn!("Failed to receive exit response from WebGPU: {error:?}.");
                 }
             }
+            webgpu::wait_for_webgpu_shutdown();
+            if let Ok(mut map) = self.webrender_wgpu.wgpu_image_map.lock() {
+                map.clear();
+            }
         }
 
         debug!("Exiting GLPlayer thread.");
