@@ -25,4 +25,8 @@ interface XRFrame {
 
   // WebXR Hit Test
   sequence<XRHitTestResult> getHitTestResults(XRHitTestSource hitTestSource);
+
+  // XRift 独自: 追加トラッカー（XR_MNDX_xdev_space）の baseSpace での姿勢。
+  // トラッカーが無い・使えないランタイムでは空の配列。baseSpace の姿勢が取れないときも空。
+  [Throws] sequence<XRiftTrackerPose> xriftGetTrackers(XRSpace baseSpace);
 };

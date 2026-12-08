@@ -20,6 +20,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::window::Window;
 use crate::dom::xrhittestresult::XRHitTestResult;
 use crate::dom::xrhittestsource::XRHitTestSource;
+use crate::dom::xrifttrackerpose::XRiftTrackerPose;
 use crate::dom::xrjointpose::XRJointPose;
 use crate::dom::xrjointspace::XRJointSpace;
 use crate::dom::xrpose::XRPose;
@@ -186,6 +187,38 @@ impl XRFrameMethods<crate::DomTypeHolder> for XRFrame {
             pose.cast_unit(),
             Some(joint_frame.radius),
         )))
+    }
+
+    /// XRift 独自: 追加トラッカー（XR_MNDX_xdev_space）の `base_space` での姿勢
+    fn XriftGetTrackers(
+        &self,
+        cx: &mut JSContext,
+        base_space: &XRSpace,
+    ) -> Result<Vec<DomRoot<XRiftTrackerPose>>, Error> {
+        if self.session != base_space.session() {
+            return Err(Error::InvalidState(None));
+        }
+        if !self.active.get() {
+            return Err(Error::InvalidState(None));
+        }
+        if self.data.trackers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(base) = self.get_pose(base_space) else {
+            return Ok(Vec::new());
+        };
+        let base_inverse = base.inverse();
+        let window = self.global();
+        let window = window.as_window();
+        Ok(self
+            .data
+            .trackers
+            .iter()
+            .map(|tracker| {
+                let pose = tracker.transform.then(&base_inverse);
+                XRiftTrackerPose::new(cx, window, pose, tracker)
+            })
+            .collect())
     }
 
     /// <https://immersive-web.github.io/hit-test/#dom-xrframe-gethittestresults>

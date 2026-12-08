@@ -7,7 +7,8 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Floor, HitTestId, HitTestResult, InputFrame, Native, SubImages, Viewer, Viewports, Views,
+    ApiSpace, Floor, HitTestId, HitTestResult, InputFrame, Native, SubImages, Viewer, Viewports,
+    Views,
 };
 
 /// The per-frame data that is provided by the device.
@@ -31,6 +32,24 @@ pub struct Frame {
 
     /// The average point in time this XRFrame is expected to be displayed on the devices' display
     pub predicted_display_time: f64,
+
+    /// 入力ソース以外の追加トラッカー（XRift 独自。OpenXR の XR_MNDX_xdev_space から取る）
+    pub trackers: Vec<TrackerFrame>,
+}
+
+/// 1 台の追加トラッカーのフレームごとの姿勢（XRift 独自）
+#[derive(Clone, Debug, Serialize, Deserialize, MallocSizeOf)]
+pub struct TrackerFrame {
+    /// ランタイムが付けたデバイス名（例: `WiVRn Generic Tracker #1`）
+    pub name: String,
+    /// ランタイムが付けたシリアル
+    pub serial: String,
+    /// native 空間でのトラッカーの姿勢
+    pub transform: RigidTransform3D<f32, ApiSpace, Native>,
+    /// 位置が有効か。無効なときの `transform` の位置は意味を持たない
+    pub position_valid: bool,
+    /// 回転が有効か。無効なときの `transform` の回転は意味を持たない
+    pub orientation_valid: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, MallocSizeOf)]

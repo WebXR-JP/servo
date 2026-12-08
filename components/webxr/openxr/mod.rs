@@ -56,6 +56,7 @@ use graphics_egl::Backend;
 pub mod shell;
 #[cfg(not(target_os = "windows"))]
 mod shell_vulkan;
+mod xdev;
 
 /// STAGE を測れないランタイムで使う、LOCAL の原点から床までの高さ（m）。
 const HEIGHT: f32 = 1.4;
@@ -265,6 +266,8 @@ pub struct CreatedInstance {
     supported_interaction_profiles: Vec<&'static str>,
     supports_passthrough: bool,
     supports_updating_framerate: bool,
+    /// XR_MNDX_xdev_space を有効にでき、システムも xdev の空間を作れる
+    supports_xdev_space: bool,
 }
 
 fn create_instance(
@@ -343,6 +346,11 @@ fn create_instance_inner(
         exts.fb_display_refresh_rate = true;
     }
 
+    let enable_xdev_space = xdev::is_supported(&supported);
+    if enable_xdev_space {
+        exts.other.push(xdev::EXTENSION_NAME.to_vec());
+    }
+
     let supported_interaction_profiles = get_supported_interaction_profiles(&supported, &mut exts);
 
     let instance = entry
@@ -357,6 +365,9 @@ fn create_instance_inner(
             .supports_hand_tracking(system)
             .map_err(|e| format!("Instance::supports_hand_tracking {:?}", e))?;
     }
+
+    let supports_xdev_space = enable_xdev_space && xdev::system_supports(&instance, system);
+    info!("XR_MNDX_xdev_space: extension={enable_xdev_space} system={supports_xdev_space}");
 
     let supports_mutable_fov = {
         let properties = instance
@@ -378,6 +389,7 @@ fn create_instance_inner(
         supported_interaction_profiles,
         supports_passthrough,
         supports_updating_framerate,
+        supports_xdev_space,
     })
 }
 
@@ -458,6 +470,8 @@ struct OpenXrDevice {
     viewer_space: Space,
     /// 床の高さを測るための STAGE。ランタイムが STAGE を持たないときは `None`。
     stage_space: Option<Space>,
+    /// XR_MNDX_xdev_space のトラッカー。使えないランタイムでは `None`。
+    xdev_trackers: Option<xdev::XDevTrackers<Backend>>,
     /// LOCAL の原点から床までの高さ（m）。`local-floor` は LOCAL をこの分だけ下げたもの。
     floor_height: f32,
     shared_data: Arc<Mutex<Option<SharedData>>>,
@@ -910,6 +924,7 @@ impl OpenXrDevice {
             supported_interaction_profiles,
             supports_passthrough,
             supports_updating_framerate,
+            supports_xdev_space,
         } = instance;
 
         let (init_tx, init_rx) = crossbeam_channel::unbounded();
@@ -1056,6 +1071,11 @@ impl OpenXrDevice {
             })?;
 
         let stage_space = create_stage_space(&session);
+        let xdev_trackers = if supports_xdev_space {
+            xdev::XDevTrackers::new(&instance, &session)
+        } else {
+            None
+        };
 
         let view_configuration_type = ViewConfigurationType::PRIMARY_STEREO;
         let view_configurations = instance
@@ -1180,6 +1200,7 @@ impl OpenXrDevice {
             frame_waiter,
             viewer_space,
             stage_space,
+            xdev_trackers,
             floor_height: HEIGHT,
             clip_planes: Default::default(),
             supports_secondary,
@@ -1509,6 +1530,11 @@ impl DeviceAPI for OpenXrDevice {
         let events = floor_update_event(&mut self.floor_height, floor_height)
             .into_iter()
             .collect();
+        let trackers = self
+            .xdev_trackers
+            .as_mut()
+            .map(|t| t.locate(&data.space, frame_state.predicted_display_time))
+            .unwrap_or_default();
 
         let frame = Frame {
             pose: Some(ViewerPose { transform, views }),
@@ -1516,6 +1542,7 @@ impl DeviceAPI for OpenXrDevice {
             events,
             sub_images,
             hit_test_results: vec![],
+            trackers,
             predicted_display_time: frame_state.predicted_display_time.as_nanos() as f64,
         };
 

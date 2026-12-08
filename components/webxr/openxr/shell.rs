@@ -46,6 +46,7 @@ use super::graphics_egl::{
 use super::input::OpenXRInput;
 use super::interaction_profiles::get_profiles_from_path;
 use super::shell_vulkan::{ExportedOpaqueImage, ImportedDmaBufImage, VulkanContext};
+use super::xdev::XDevTrackers;
 use super::{
     AppInfo, CreatedInstance, HEIGHT, IDENTITY_POSE, VIEW_INIT, ViewInfo, create_stage_space,
     create_vulkan_instance, floor_transform, floor_update_event, image_rect, locate_floor_height,
@@ -170,6 +171,7 @@ struct WebXrFrameData {
     select_events: Vec<(InputId, SelectKind, webxr_api::SelectEvent)>,
     input_changed: (bool, bool),
     pending_events: Vec<HostWebXrEvent>,
+    trackers: Vec<webxr_api::TrackerFrame>,
 }
 
 /// `BeginWebXrFrame` の失敗理由。
@@ -619,6 +621,7 @@ impl DeviceAPI for OpenXrShellDevice {
             sub_images,
             hit_test_results: vec![],
             predicted_display_time: frame_data.predicted_display_time,
+            trackers: frame_data.trackers,
         };
 
         for (id, kind, select_ev) in frame_data.select_events {
@@ -1080,6 +1083,8 @@ struct OpenXrShellHost {
     local_space: Space,
     /// `local-floor` の床を測るための STAGE。ランタイムが STAGE を持たないときは `None`。
     stage_space: Option<Space>,
+    /// XR_MNDX_xdev_space のトラッカー（WiVRn の Generic Tracker など）。使えないランタイムでは `None`。
+    xdev_trackers: Option<XDevTrackers<Vulkan>>,
     frame_stream: FrameStream<Vulkan>,
     frame_waiter: FrameWaiter,
     session: Session<Vulkan>,
@@ -1151,6 +1156,7 @@ impl OpenXrShellHost {
             system,
             supports_mutable_fov,
             supported_interaction_profiles,
+            supports_xdev_space,
             ..
         } = create_vulkan_instance(true, &app_info)?;
 
@@ -1217,6 +1223,11 @@ impl OpenXrShellHost {
             .create_reference_space(ReferenceSpaceType::VIEW, IDENTITY_POSE)
             .map_err(|e| format!("create_reference_space(VIEW) 失敗: {e:?}"))?;
         let stage_space = create_stage_space(&session);
+        let xdev_trackers = if supports_xdev_space {
+            XDevTrackers::new(&instance, &session)
+        } else {
+            None
+        };
 
         let view_configs = instance
             .enumerate_view_configuration_views(system, ViewConfigurationType::PRIMARY_STEREO)
@@ -1258,6 +1269,7 @@ impl OpenXrShellHost {
             viewer_space,
             local_space,
             stage_space,
+            xdev_trackers,
             frame_stream,
             frame_waiter,
             session,
@@ -2215,6 +2227,11 @@ impl OpenXrShellHost {
 
         let input_changed = (right.frame.input_changed, left.frame.input_changed);
         let pending_events = std::mem::take(&mut webxr.pending_events);
+        let trackers = self
+            .xdev_trackers
+            .as_mut()
+            .map(|t| t.locate(&self.local_space, frame_state.predicted_display_time))
+            .unwrap_or_default();
 
         Ok(WebXrFrameData {
             viewer_transform,
@@ -2227,6 +2244,7 @@ impl OpenXrShellHost {
             select_events,
             input_changed,
             pending_events,
+            trackers,
         })
     }
 

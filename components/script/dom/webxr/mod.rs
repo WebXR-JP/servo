@@ -17,6 +17,7 @@ pub(crate) mod xrframe;
 pub(crate) mod xrhand;
 pub(crate) mod xrhittestresult;
 pub(crate) mod xrhittestsource;
+pub(crate) mod xrifttrackerpose;
 pub(crate) mod xrinputsource;
 pub(crate) mod xrinputsourcearray;
 pub(crate) mod xrinputsourceevent;
