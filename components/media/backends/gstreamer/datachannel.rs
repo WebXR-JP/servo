@@ -35,20 +35,23 @@ impl GStreamerWebRtcDataChannel {
         if let Some(max_packet_life_time) = init.max_packet_life_time {
             init_struct.set_value(
                 "max-packet-lifetime",
-                (max_packet_life_time as u32).to_send_value(),
+                i32::from(max_packet_life_time).to_send_value(),
             );
         }
 
         if let Some(max_retransmits) = init.max_retransmits {
-            init_struct.set_value("max-retransmits", (max_retransmits as u32).to_send_value());
+            init_struct.set_value("max-retransmits", i32::from(max_retransmits).to_send_value());
         }
 
         if let Some(id) = init.id {
-            init_struct.set_value("id", (id as u32).to_send_value());
+            init_struct.set_value("id", i32::from(id).to_send_value());
         }
 
+        // webrtcbin は数値オプションを gst_structure_get_int で読むので i32 で渡す。
+        // 不正な組み合わせ（negotiated で id 無しなど）では NULL を返すので、panic させずにエラーにする。
         let channel = webrtc
-            .emit_by_name::<WebRTCDataChannel>("create-data-channel", &[&label, &init_struct]);
+            .emit_by_name::<Option<WebRTCDataChannel>>("create-data-channel", &[&label, &init_struct])
+            .ok_or_else(|| format!("webrtcbin が data channel を作れなかった (label={label:?})"))?;
 
         GStreamerWebRtcDataChannel::from(servo_channel_id, channel, thread)
     }
