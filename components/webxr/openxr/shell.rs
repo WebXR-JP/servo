@@ -1071,6 +1071,10 @@ struct OpenXrShellHost {
     mode: ShellMode,
     left_hand: OpenXRInput,
     right_hand: OpenXRInput,
+    /// 現在のインタラクションプロファイルに対応する WebXR の `profiles`。
+    /// `InteractionProfileChanged` は常駐セッションの開始直後（2D モード中）に届くことが多いので、
+    /// ここに覚えておき、後から始まる WebXR セッションの入力ソースにも付ける。
+    input_profiles: Vec<String>,
     _action_set: ActionSet,
     viewer_space: Space,
     local_space: Space,
@@ -1249,6 +1253,7 @@ impl OpenXrShellHost {
             mode: ShellMode::Browser2D,
             left_hand,
             right_hand,
+            input_profiles: Vec::new(),
             _action_set: action_set,
             viewer_space,
             local_space,
@@ -1728,11 +1733,18 @@ impl OpenXrShellHost {
             primary_blend_mode: self.primary_blend_mode,
             supports_mutable_fov: self.supports_mutable_fov,
             initial_inputs: vec![
-                self.right_hand.input_source(),
-                self.left_hand.input_source(),
+                self.input_source_with_profiles(&self.right_hand),
+                self.input_source_with_profiles(&self.left_hand),
             ],
             visibility: self.current_visibility(),
         })
+    }
+
+    /// `profiles` を現在のインタラクションプロファイルで埋めた入力ソース。
+    fn input_source_with_profiles(&self, hand: &OpenXRInput) -> InputSource {
+        let mut source = hand.input_source();
+        source.profiles.clone_from(&self.input_profiles);
+        source
     }
 
     fn detach_webxr(&mut self) {
@@ -2414,14 +2426,16 @@ impl OpenXrShellHost {
                     if let Ok(path) = self.instance.string_to_path("/user/hand/right") {
                         if let Ok(profile_path) = self.session.current_interaction_profile(path) {
                             if let Ok(profile) = self.instance.path_to_string(profile_path) {
-                                let profiles: Vec<String> = get_profiles_from_path(profile)
+                                self.input_profiles = get_profiles_from_path(profile.clone())
                                     .iter()
                                     .map(|s| s.to_string())
                                     .collect();
-                                let mut new_left = self.left_hand.input_source();
-                                new_left.profiles.clone_from(&profiles);
-                                let mut new_right = self.right_hand.input_source();
-                                new_right.profiles = profiles;
+                                info!(
+                                    "[xr-shell] インタラクションプロファイル: {profile} -> {:?}",
+                                    self.input_profiles
+                                );
+                                let new_left = self.input_source_with_profiles(&self.left_hand);
+                                let new_right = self.input_source_with_profiles(&self.right_hand);
                                 if let ShellMode::WebXr(ref mut webxr) = self.mode {
                                     webxr.pending_events.push(HostWebXrEvent::UpdateInput(
                                         new_left.id,
