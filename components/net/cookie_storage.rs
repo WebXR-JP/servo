@@ -55,7 +55,7 @@ impl CookieStorage {
         let cookies = self.cookies_map.entry(domain).or_default();
 
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 2
-        if !cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if !cookie.cookie.secure().unwrap_or(false) && !url.is_secure_for_cookies() {
             let new_domain = cookie.cookie.domain().as_ref().unwrap().to_owned();
             let new_path = cookie.cookie.path().as_ref().unwrap().to_owned();
 
@@ -153,7 +153,7 @@ impl CookieStorage {
     // http://tools.ietf.org/html/rfc6265#section-5.3
     pub fn push(&mut self, mut cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
-        if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_for_cookies() {
             return;
         }
 

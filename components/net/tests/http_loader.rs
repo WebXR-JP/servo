@@ -937,6 +937,18 @@ fn test_when_cookie_received_marked_secure_is_ignored_for_http() {
         };
     let (server, url) = make_server(handler);
 
+    // localhost・ループバックの http は Cookie では secure 扱いになるので、
+    // ループバック以外の名前で同じサーバーへ向ける（対応表は他のテストと同じにして競合させない）。
+    let ip = "127.0.0.1".parse().unwrap();
+    let mut host_table = HashMap::new();
+    host_table.insert("mozilla.com".to_owned(), ip);
+    host_table.insert("mozilla.org".to_owned(), ip);
+    replace_host_table(host_table);
+    let url = UrlWithBlobClaim::new(
+        ServoUrl::parse(&format!("http://mozilla.com:{}/", url.port().unwrap())).unwrap(),
+        None,
+    );
+
     let mut context = new_fetch_context(None, None);
 
     assert_cookie_for_domain(&context.state.cookie_jar, url.as_str(), None);

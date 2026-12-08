@@ -150,6 +150,34 @@ fn test_cookie_secure_prefix() {
 }
 
 #[test]
+fn test_secure_cookie_on_loopback_http() {
+    for origin in [
+        "http://localhost:8080",
+        "http://app.localhost:8080",
+        "http://127.0.0.1:8080",
+    ] {
+        let url = &ServoUrl::parse(&format!("{origin}/login")).unwrap();
+        let cookie = cookie::Cookie::parse("SID=12345; Secure; SameSite=None; Path=/").unwrap();
+        let cookie = ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP)
+            .unwrap_or_else(|| panic!("{origin} で Secure Cookie が作れない"));
+
+        let mut storage = CookieStorage::new(5);
+        storage.push(cookie, url, CookieSource::HTTP);
+        let next = &ServoUrl::parse(&format!("{origin}/world")).unwrap();
+        assert_eq!(
+            storage.cookies_for_url(next, CookieSource::HTTP).as_deref(),
+            Some("SID=12345"),
+            "{origin} で Secure Cookie が送られない"
+        );
+    }
+
+    // ループバック以外の http は従来どおり secure ではない。
+    let url = &ServoUrl::parse("http://example.com").unwrap();
+    let cookie = cookie::Cookie::parse("SID=12345; Secure").unwrap();
+    assert!(ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP).is_none());
+}
+
+#[test]
 fn test_cookie_host_prefix() {
     let url = &ServoUrl::parse("https://example.com").unwrap();
     let cookie = cookie::Cookie::parse("__Host-SID=12345").unwrap();

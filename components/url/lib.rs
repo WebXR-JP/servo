@@ -100,6 +100,14 @@ impl ServoUrl {
         scheme == "https" || scheme == "wss"
     }
 
+    /// Cookie の仕様でいう「secure な接続」（ユーザーエージェントが定める）か。
+    /// Chrome・Firefox と同じく、https / wss に加えて localhost・ループバックへの http / ws も含める。
+    /// これが無いと `http://localhost` の開発環境で `Secure` 付き Cookie を保存も送信もできない。
+    pub fn is_secure_for_cookies(&self) -> bool {
+        self.is_secure_scheme() ||
+            (matches!(self.scheme(), "http" | "ws") && self.origin().is_potentially_trustworthy())
+    }
+
     /// <https://fetch.spec.whatwg.org/#local-scheme>
     pub fn is_local_scheme(&self) -> bool {
         let scheme = self.scheme();
