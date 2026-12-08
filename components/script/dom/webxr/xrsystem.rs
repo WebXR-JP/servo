@@ -95,6 +95,23 @@ impl XRSystem {
             .borrow_mut()
             .retain(|sess| Dom::from_ref(&**sess) != Dom::from_ref(session));
     }
+
+    /// 文書の破棄時に、この文書のセッションをすべて終える。
+    pub(crate) fn shut_down_sessions_for_unload(&self) {
+        if let Some(active) = self.active_immersive_session.get() {
+            self.active_immersive_session.set(None);
+            active.shut_down_for_unload();
+        }
+        let inline: Vec<_> = self
+            .active_inline_sessions
+            .borrow_mut()
+            .drain(..)
+            .map(|sess| DomRoot::from_ref(&*sess))
+            .collect();
+        for session in inline {
+            session.shut_down_for_unload();
+        }
+    }
 }
 
 impl Convert<SessionMode> for XRSessionMode {

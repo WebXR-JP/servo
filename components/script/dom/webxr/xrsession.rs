@@ -188,6 +188,19 @@ impl XRSession {
         self.ended.get()
     }
 
+    /// 文書の破棄（unloading document cleanup steps）でセッションを終える。
+    ///
+    /// 破棄後のスクリプトは `requestAnimationFrame` を返さないため、`end()` と違って
+    /// 描画ループの完了を待たずにデバイス側を終了させる。これをしないと、デバイスが
+    /// 終了を受け取らず、同じデバイスで次の `requestSession` ができなくなる。
+    pub(crate) fn shut_down_for_unload(&self) {
+        if self.ended.get() {
+            return;
+        }
+        self.ended.set(true);
+        self.session.borrow_mut().end_session_immediately();
+    }
+
     pub(crate) fn is_immersive(&self) -> bool {
         self.mode != XRSessionMode::Inline
     }

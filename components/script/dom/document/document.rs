@@ -897,6 +897,11 @@ impl Document {
         // > "Whenever the unloading document cleanup steps run with a document, fully exit fullscreen document."
         self.fully_exit_fullscreen(cx);
 
+        // WebXR: 文書を離れるときはセッションを終える。終えないとデバイス側が
+        // セッションを保持したままになり、遷移先の文書で `requestSession` できない。
+        #[cfg(feature = "webxr")]
+        self.window.shut_down_xr_sessions_for_unload();
+
         // Step 1. Let window be document's relevant global object.
         // Step 2. For each WebSocket object webSocket whose relevant global object is window, make disappear webSocket.
         if self.close_outstanding_websockets() {

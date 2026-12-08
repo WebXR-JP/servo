@@ -101,6 +101,9 @@ enum SessionMsg {
     CancelHitTest(HitTestId),
     UpdateFrameRate(f32, ProfileGenericCallback<f32>),
     Quit,
+    /// 描画ループ中でも次の `RenderAnimationFrame` を待たずに終了する。
+    /// 文書の破棄時など、スクリプトがもうフレームを返さない場合に使う。
+    QuitImmediately,
     GetBoundsGeometry(GenericSender<Option<Vec<Point2D<f32, Floor>>>>),
 }
 
@@ -234,6 +237,11 @@ impl Session {
 
     pub fn end_session(&mut self) {
         let _ = self.sender.send(SessionMsg::Quit);
+    }
+
+    /// 描画ループの途中でも直ちにセッションを終える。文書の破棄時に使う。
+    pub fn end_session_immediately(&mut self) {
+        let _ = self.sender.send(SessionMsg::QuitImmediately);
     }
 
     pub fn apply_event(&mut self, event: FrameUpdateEvent) {
@@ -428,6 +436,10 @@ where
                 } else {
                     self.render_state = RenderState::PendingQuit;
                 }
+            },
+            SessionMsg::QuitImmediately => {
+                self.quit();
+                return false;
             },
             SessionMsg::GetBoundsGeometry(sender) => {
                 let bounds = self.device.reference_space_bounds();

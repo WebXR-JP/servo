@@ -3828,6 +3828,15 @@ impl Window {
             .is_some_and(|xr| xr.pending_or_active_session())
     }
 
+    /// 文書の破棄時に、この window の WebXR セッションを終える。
+    /// `navigator.xr` がまだ作られていなければ何もしない。
+    #[cfg(feature = "webxr")]
+    pub(crate) fn shut_down_xr_sessions_for_unload(&self) {
+        if let Some(xr) = self.navigator.get().as_ref().and_then(|nav| nav.xr()) {
+            xr.shut_down_sessions_for_unload();
+        }
+    }
+
     #[cfg(all(feature = "webgl", not(feature = "webxr")))]
     pub(crate) fn in_immersive_xr_session(&self) -> bool {
         false
