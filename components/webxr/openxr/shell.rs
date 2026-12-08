@@ -47,8 +47,9 @@ use super::input::OpenXRInput;
 use super::interaction_profiles::get_profiles_from_path;
 use super::shell_vulkan::{ExportedOpaqueImage, ImportedDmaBufImage, VulkanContext};
 use super::{
-    AppInfo, CreatedInstance, HEIGHT, IDENTITY_POSE, VIEW_INIT, ViewInfo, create_vulkan_instance,
-    image_rect, transform,
+    AppInfo, CreatedInstance, HEIGHT, IDENTITY_POSE, VIEW_INIT, ViewInfo, create_stage_space,
+    create_vulkan_instance, floor_transform, floor_update_event, image_rect, locate_floor_height,
+    transform,
 };
 use crate::SurfmanGL;
 use crate::gl_utils::GlClearer;
@@ -164,6 +165,8 @@ struct WebXrFrameData {
     views: Views,
     inputs: Vec<webxr_api::InputFrame>,
     predicted_display_time: f64,
+    /// STAGE で測った、LOCAL の原点から床までの高さ（m）。測れなかったフレームは `None`。
+    floor_height: Option<f32>,
     select_events: Vec<(InputId, SelectKind, webxr_api::SelectEvent)>,
     input_changed: (bool, bool),
     pending_events: Vec<HostWebXrEvent>,
@@ -381,6 +384,8 @@ struct OpenXrShellDevice {
     granted_features: Vec<String>,
     clip_planes: ClipPlanes,
     detached: bool,
+    /// LOCAL の原点から床までの高さ（m）。`local-floor` は LOCAL をこの分だけ下げたもの。
+    floor_height: f32,
 }
 
 impl OpenXrShellDevice {
@@ -425,6 +430,7 @@ impl OpenXrShellDevice {
             granted_features,
             clip_planes: ClipPlanes::default(),
             detached: false,
+            floor_height: HEIGHT,
         })
     }
 
@@ -455,8 +461,7 @@ impl Drop for OpenXrShellDevice {
 
 impl DeviceAPI for OpenXrShellDevice {
     fn floor_transform(&self) -> Option<RigidTransform3D<f32, Native, Floor>> {
-        let translation = Vector3D::new(0.0, HEIGHT, 0.0);
-        Some(RigidTransform3D::from_translation(translation))
+        Some(floor_transform(self.floor_height))
     }
 
     fn viewports(&self) -> Viewports {
@@ -608,7 +613,9 @@ impl DeviceAPI for OpenXrShellDevice {
                 views: frame_data.views,
             }),
             inputs: frame_data.inputs,
-            events: vec![],
+            events: floor_update_event(&mut self.floor_height, frame_data.floor_height)
+                .into_iter()
+                .collect(),
             sub_images,
             hit_test_results: vec![],
             predicted_display_time: frame_data.predicted_display_time,
@@ -1067,6 +1074,8 @@ struct OpenXrShellHost {
     _action_set: ActionSet,
     viewer_space: Space,
     local_space: Space,
+    /// `local-floor` の床を測るための STAGE。ランタイムが STAGE を持たないときは `None`。
+    stage_space: Option<Space>,
     frame_stream: FrameStream<Vulkan>,
     frame_waiter: FrameWaiter,
     session: Session<Vulkan>,
@@ -1203,6 +1212,7 @@ impl OpenXrShellHost {
         let viewer_space = session
             .create_reference_space(ReferenceSpaceType::VIEW, IDENTITY_POSE)
             .map_err(|e| format!("create_reference_space(VIEW) 失敗: {e:?}"))?;
+        let stage_space = create_stage_space(&session);
 
         let view_configs = instance
             .enumerate_view_configuration_views(system, ViewConfigurationType::PRIMARY_STEREO)
@@ -1242,6 +1252,7 @@ impl OpenXrShellHost {
             _action_set: action_set,
             viewer_space,
             local_space,
+            stage_space,
             frame_stream,
             frame_waiter,
             session,
@@ -2198,6 +2209,9 @@ impl OpenXrShellHost {
             views: Views::Stereo(self.left_view.view(), self.right_view.view()),
             inputs: vec![right.frame, left.frame],
             predicted_display_time: frame_state.predicted_display_time.as_nanos() as f64,
+            floor_height: self.stage_space.as_ref().and_then(|stage| {
+                locate_floor_height(stage, &self.local_space, frame_state.predicted_display_time)
+            }),
             select_events,
             input_changed,
             pending_events,

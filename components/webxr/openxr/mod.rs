@@ -18,17 +18,17 @@ use openxr::{
     CompositionLayerProjection, Entry, EnvironmentBlendMode, ExtensionSet, Extent2Di, FormFactor,
     Fovf, FrameState, FrameStream, FrameWaiter, Instance, Passthrough,
     PassthroughFlagsFB, PassthroughLayerFB, PassthroughLayerPurposeFB, Posef, Quaternionf,
-    ReferenceSpaceType, SecondaryEndInfo, Session, Space, SwapchainCreateFlags,
+    ReferenceSpaceType, SecondaryEndInfo, Session, Space, SpaceLocationFlags, SwapchainCreateFlags,
     SwapchainCreateInfo, SwapchainUsageFlags, SystemId, Vector3f, Version, ViewConfigurationType,
 };
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use webxr_api::util::{self, ClipPlanes};
 use webxr_api::{
     self, BaseSpace, Capture, ContextId, DeviceAPI, DiscoveryAPI, Display, Error, Event,
-    EventBuffer, Floor, Frame, GLContexts, InputId, InputSource, LayerGrandManager, LayerId,
-    LayerInit, LayerManager, LayerManagerAPI, LeftEye, Native, Quitter, RightEye, SelectKind,
-    Session as WebXrSession, SessionBuilder, SessionInit, SessionMode, SubImage, SubImages, View,
-    ViewerPose, Viewport, Viewports, Views, Visibility,
+    EventBuffer, Floor, Frame, FrameUpdateEvent, GLContexts, InputId, InputSource,
+    LayerGrandManager, LayerId, LayerInit, LayerManager, LayerManagerAPI, LeftEye, Native,
+    Quitter, RightEye, SelectKind, Session as WebXrSession, SessionBuilder, SessionInit,
+    SessionMode, SubImage, SubImages, View, ViewerPose, Viewport, Viewports, Views, Visibility,
 };
 
 use crate::SurfmanGL;
@@ -57,7 +57,59 @@ pub mod shell;
 #[cfg(not(target_os = "windows"))]
 mod shell_vulkan;
 
+/// STAGE を測れないランタイムで使う、LOCAL の原点から床までの高さ（m）。
 const HEIGHT: f32 = 1.4;
+
+/// 床の高さがこの値（m）より動いたときだけ `local-floor` を更新する。
+const FLOOR_UPDATE_EPSILON: f32 = 0.001;
+
+/// `local-floor` の床を測るための STAGE を作る。ランタイムが STAGE を持たないときは `None`。
+///
+/// LOCAL の高さはランタイムごとに違う（WiVRn は床から 1.6m）ため、固定値の [`HEIGHT`] では床がずれる。
+fn create_stage_space<G: openxr::Graphics>(session: &Session<G>) -> Option<Space> {
+    match session.enumerate_reference_spaces() {
+        Ok(types) if types.contains(&ReferenceSpaceType::STAGE) => session
+            .create_reference_space(ReferenceSpaceType::STAGE, IDENTITY_POSE)
+            .inspect_err(|e| warn!("Failed to create STAGE space: {:?}", e))
+            .ok(),
+        Ok(_) => None,
+        Err(e) => {
+            warn!("Session::enumerate_reference_spaces {:?}", e);
+            None
+        },
+    }
+}
+
+/// STAGE の原点が LOCAL でどの高さにあるかを測り、LOCAL の原点から床までの高さ（m）を返す。
+fn locate_floor_height(
+    stage_space: &Space,
+    local_space: &Space,
+    time: openxr::Time,
+) -> Option<f32> {
+    let location = stage_space
+        .locate(local_space, time)
+        .inspect_err(|e| warn!("Error locating STAGE space: {:?}", e))
+        .ok()?;
+    location
+        .location_flags
+        .contains(SpaceLocationFlags::POSITION_VALID)
+        .then(|| -location.pose.position.y)
+}
+
+/// 新しい床の高さが現在の値から動いていれば、`local-floor` の更新イベントを返す。
+fn floor_update_event(current: &mut f32, measured: Option<f32>) -> Option<FrameUpdateEvent> {
+    let measured = measured?;
+    if (measured - *current).abs() <= FLOOR_UPDATE_EPSILON {
+        return None;
+    }
+    *current = measured;
+    Some(FrameUpdateEvent::UpdateFloorTransform(Some(floor_transform(measured))))
+}
+
+/// LOCAL（Native）から `local-floor` への変換。床は LOCAL の原点から `floor_height` 下にある。
+fn floor_transform(floor_height: f32) -> RigidTransform3D<f32, Native, Floor> {
+    RigidTransform3D::from_translation(Vector3D::new(0.0, floor_height, 0.0))
+}
 
 const IDENTITY_POSE: Posef = Posef {
     orientation: Quaternionf {
@@ -404,6 +456,10 @@ struct OpenXrDevice {
     frame_waiter: FrameWaiter,
     layer_manager: LayerManager,
     viewer_space: Space,
+    /// 床の高さを測るための STAGE。ランタイムが STAGE を持たないときは `None`。
+    stage_space: Option<Space>,
+    /// LOCAL の原点から床までの高さ（m）。`local-floor` は LOCAL をこの分だけ下げたもの。
+    floor_height: f32,
     shared_data: Arc<Mutex<Option<SharedData>>>,
     clip_planes: ClipPlanes,
     supports_secondary: bool,
@@ -999,6 +1055,8 @@ impl OpenXrDevice {
                 Error::BackendSpecific(format!("Session::create_reference_space {:?}", e))
             })?;
 
+        let stage_space = create_stage_space(&session);
+
         let view_configuration_type = ViewConfigurationType::PRIMARY_STEREO;
         let view_configurations = instance
             .enumerate_view_configuration_views(system, view_configuration_type)
@@ -1121,6 +1179,8 @@ impl OpenXrDevice {
             session,
             frame_waiter,
             viewer_space,
+            stage_space,
+            floor_height: HEIGHT,
             clip_planes: Default::default(),
             supports_secondary,
             supports_mutable_fov,
@@ -1282,8 +1342,7 @@ impl SharedData {
 
 impl DeviceAPI for OpenXrDevice {
     fn floor_transform(&self) -> Option<RigidTransform3D<f32, Native, Floor>> {
-        let translation = Vector3D::new(0.0, HEIGHT, 0.0);
-        Some(RigidTransform3D::from_translation(translation))
+        Some(floor_transform(self.floor_height))
     }
 
     fn viewports(&self) -> Viewports {
@@ -1444,10 +1503,17 @@ impl DeviceAPI for OpenXrDevice {
         let left_input_changed = left.frame.input_changed;
         let right_input_changed = right.frame.input_changed;
 
+        let floor_height = self.stage_space.as_ref().and_then(|stage| {
+            locate_floor_height(stage, &data.space, frame_state.predicted_display_time)
+        });
+        let events = floor_update_event(&mut self.floor_height, floor_height)
+            .into_iter()
+            .collect();
+
         let frame = Frame {
             pose: Some(ViewerPose { transform, views }),
             inputs: vec![right.frame, left.frame],
-            events: vec![],
+            events,
             sub_images,
             hit_test_results: vec![],
             predicted_display_time: frame_state.predicted_display_time.as_nanos() as f64,
