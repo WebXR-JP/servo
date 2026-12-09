@@ -440,6 +440,11 @@ impl OpenXRInput {
         ret
     }
 
+    /// このコントローラーの姿勢の空間（エイムとグリップ）
+    pub(super) fn pose_spaces(&self) -> [&Space; 2] {
+        [&self.action_aim_space, &self.action_grip_space]
+    }
+
     pub(super) fn frame<G: Graphics>(
         &mut self,
         session: &Session<G>,

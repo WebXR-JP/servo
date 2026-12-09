@@ -4,10 +4,13 @@
 
 //! XR_MNDX_xdev_space（Monado / WiVRn）で、入力ソース以外のトラッカーの姿勢を読む。
 //!
-//! PICO Motion Tracker などのフルトラ用トラッカーを、WiVRn は `WiVRn Generic Tracker #N` という
-//! xdev として公開する。ここではそれらの空間を WebXR セッションと同じ OpenXR セッション上に作り、
+//! ランタイムはフルトラ用トラッカー（WiVRn の `WiVRn Generic Tracker #N`、VIVE Tracker など）を xdev として公開する。
+//! ここではそれらの空間を WebXR セッションと同じ OpenXR セッション上に作り、
 //! フレームごとに native（LOCAL）空間で位置を取って [`TrackerFrame`] にする。
-//! 部位（hips など）への割り当てはしない。ページ側でデバイス名から決める。
+//! 部位（hips など）への割り当てはしない。ページ側で決める。
+//!
+//! xdev には HMD やコントローラー（視線などの付属デバイスを含む）も含まれ、拡張はデバイスの種類を返さない。
+//! そのため、ビューアーやコントローラーの空間と同じ位置にある xdev を、そのフレームではトラッカーとして渡さない。
 //!
 //! openxr-sys に定義が無いので、拡張の型と関数はここで宣言する。
 
@@ -22,11 +25,15 @@ use webxr_api::TrackerFrame;
 /// 拡張名（NUL 終端。openxr の `ExtensionSet::other` と同じ形）
 pub(crate) const EXTENSION_NAME: &[u8] = b"XR_MNDX_xdev_space\0";
 
-/// 対象にするデバイス名の先頭。空にするとすべての xdev を対象にする
-const DEVICE_NAME_PREFIX: &str = "WiVRn Generic Tracker";
-
-/// 環境変数でデバイス名の先頭を差し替える（空文字ですべて）
+/// 環境変数で、対象にするデバイス名の先頭を指定する（未設定・空文字ですべての xdev）
 const DEVICE_NAME_PREFIX_ENV: &str = "XRIFT_XDEV_TRACKER_PREFIX";
+
+/// HMD・コントローラーと同じデバイスとみなす距離（m）。
+///
+/// 同じデバイスなら、比べる姿勢（ビューアー、グリップ、エイム）のどれかとほぼ一致する。
+/// 体に付けたトラッカーが頭やコントローラーの 2 cm 以内に来ることはまず無い、という仮定の値。
+/// 手に持ったトラッカーがこれより近づいたフレームでは、そのトラッカーも渡さない。
+const SAME_DEVICE_DISTANCE: f32 = 0.02;
 
 /// xdev の一覧の世代番号を確かめる間隔
 const GENERATION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -204,8 +211,7 @@ impl<G> XDevTrackers<G> {
                 return None;
             },
         };
-        let prefix = std::env::var(DEVICE_NAME_PREFIX_ENV)
-            .unwrap_or_else(|_| DEVICE_NAME_PREFIX.to_owned());
+        let prefix = std::env::var(DEVICE_NAME_PREFIX_ENV).unwrap_or_default();
         let mut trackers = Self {
             session: session.clone(),
             fns,
@@ -310,7 +316,7 @@ impl<G> XDevTrackers<G> {
             });
         }
         info!(
-            "[xdev] トラッカー {} 台 (prefix={:?}): {:?}",
+            "[xdev] xdev {} 台 (prefix={:?}、HMD・コントローラーはフレームごとに位置で除く): {:?}",
             self.devices.len(),
             self.prefix,
             self.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
@@ -342,11 +348,27 @@ impl<G> XDevTrackers<G> {
 
     /// `base`（native 空間）で各トラッカーの姿勢を取る。
     /// 値がまだ届いていない（長さ 0 のクォータニオンの）デバイスは回転を無効として扱う。
-    pub(crate) fn locate(&mut self, base: &Space, time: Time) -> Vec<TrackerFrame> {
+    /// `input_spaces`（ビューアー・コントローラーのグリップとエイム）と同じ位置にある xdev は、
+    /// HMD・コントローラーそのものなので返さない。
+    pub(crate) fn locate(
+        &mut self,
+        base: &Space,
+        time: Time,
+        input_spaces: &[&Space],
+    ) -> Vec<TrackerFrame> {
         self.refresh_if_changed();
         self.devices
             .iter()
             .filter_map(|device| {
+                // ADR: 判定は毎フレーム、状態を持たずに行う。一度の一致で除外し続けると、手に持った
+                // トラッカーが一瞬コントローラーに近づいただけで消えたままになるため。
+                // 呼び出しはトラッカー数 × 5 回の xrLocateSpace で、ランタイム内の姿勢の参照だけなので軽い
+                if input_spaces
+                    .iter()
+                    .any(|space| coincides(&device.space, space, time))
+                {
+                    return None;
+                }
                 let loc = device.space.locate(base, time).ok()?;
                 let position_valid = loc
                     .location_flags
@@ -377,6 +399,21 @@ impl<G> XDevTrackers<G> {
             })
             .collect()
     }
+}
+
+/// 2 つの空間の位置が [`SAME_DEVICE_DISTANCE`] 以内か。位置が取れないときは `false`
+fn coincides(a: &Space, b: &Space, time: Time) -> bool {
+    let Ok(loc) = a.locate(b, time) else {
+        return false;
+    };
+    if !loc
+        .location_flags
+        .contains(SpaceLocationFlags::POSITION_VALID)
+    {
+        return false;
+    }
+    let p = loc.pose.position;
+    p.x * p.x + p.y * p.y + p.z * p.z <= SAME_DEVICE_DISTANCE * SAME_DEVICE_DISTANCE
 }
 
 impl<G> Drop for XDevTrackers<G> {

@@ -2227,10 +2227,13 @@ impl OpenXrShellHost {
 
         let input_changed = (right.frame.input_changed, left.frame.input_changed);
         let pending_events = std::mem::take(&mut webxr.pending_events);
+        let [left_aim, left_grip] = self.left_hand.pose_spaces();
+        let [right_aim, right_grip] = self.right_hand.pose_spaces();
+        let input_spaces = [&self.viewer_space, left_aim, left_grip, right_aim, right_grip];
         let trackers = self
             .xdev_trackers
             .as_mut()
-            .map(|t| t.locate(&self.local_space, frame_state.predicted_display_time))
+            .map(|t| t.locate(&self.local_space, frame_state.predicted_display_time, &input_spaces))
             .unwrap_or_default();
 
         Ok(WebXrFrameData {

@@ -1530,10 +1530,13 @@ impl DeviceAPI for OpenXrDevice {
         let events = floor_update_event(&mut self.floor_height, floor_height)
             .into_iter()
             .collect();
+        let [left_aim, left_grip] = self.left_hand.pose_spaces();
+        let [right_aim, right_grip] = self.right_hand.pose_spaces();
+        let input_spaces = [&self.viewer_space, left_aim, left_grip, right_aim, right_grip];
         let trackers = self
             .xdev_trackers
             .as_mut()
-            .map(|t| t.locate(&data.space, frame_state.predicted_display_time))
+            .map(|t| t.locate(&data.space, frame_state.predicted_display_time, &input_spaces))
             .unwrap_or_default();
 
         let frame = Frame {
