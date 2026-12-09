@@ -288,7 +288,7 @@ impl WebGLFramebuffer {
             return Err(WebGLError::InvalidFramebufferOperation);
         }
         fn format_of(attachment: &Option<WebGLFramebufferAttachment>) -> Option<u32> {
-            match attachment {
+            let format = match attachment {
                 Some(WebGLFramebufferAttachment::Renderbuffer(rb)) => Some(rb.internal_format()),
                 Some(WebGLFramebufferAttachment::Texture { texture, level }) => {
                     if *level < 0 {
@@ -299,7 +299,15 @@ impl WebGLFramebuffer {
                         .map(|info| info.internal_format().as_gl_constant())
                 },
                 None => None,
-            }
+            }?;
+            // サイズ指定なしの DEPTH_STENCIL は DEPTH24_STENCIL8 として確保される
+            // （WebGL 1.0 仕様 6.8 / renderbuffer_format）。記録上の値のまま比べると、
+            // DEPTH24_STENCIL8 との blitFramebuffer が形式不一致で拒否される
+            // （three の WebGL2 バックエンドが MSAA を resolve する blit がこれで落ちる）。
+            Some(match format {
+                constants::DEPTH_STENCIL => constants::DEPTH24_STENCIL8,
+                other => other,
+            })
         }
         let color = self
             .attachment_binding(constants::COLOR_ATTACHMENT0)
