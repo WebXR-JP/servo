@@ -14,7 +14,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 
 use ash::vk::{self, Handle as _};
-use log::info;
+use log::{info, warn};
 use openxr::{self, Graphics, Instance, SystemId, sys};
 use webxr_api::{Error, WebGpuTextureFormat};
 
@@ -152,6 +152,32 @@ impl ExportedOpaqueImage {
     }
 }
 
+/// 配置かサイズが合わない WebGPU 転送で中継する作業用画像。
+///
+/// チャンネル配置とサイズはスワップチェーンに合わせ、UNORM/sRGB の別は
+/// 転送元（`src.format`）に合わせる。blit は転送元と同じ符号化の間で行うため
+/// 拡縮とチャンネル入替だけが起き、スワップチェーンへの生コピーでは
+/// ビットがそのまま移る。内容はフレームを跨いで使わないため、使用後の
+/// レイアウトには戻さず、次回は `oldLayout = UNDEFINED` の遷移で中身を捨てる
+/// （`newLayout` に `UNDEFINED` は指定できない）。
+struct WebGpuScratchImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+}
+
+impl WebGpuScratchImage {
+    fn destroy(self, device: &ash::Device) {
+        // SAFETY: GPU キュー待機後に呼ばれるため `image` / `memory` は未使用。
+        unsafe {
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
 /// 常駐シェルが所有する Vulkan コンテキスト。
 pub(super) struct VulkanContext {
     _entry: ash::Entry,
@@ -169,6 +195,7 @@ pub(super) struct VulkanContext {
     external_memory_fd_fn: Option<ash::khr::external_memory_fd::Device>,
     staging: Option<HostBuffer>,
     readback: Option<HostBuffer>,
+    webgpu_scratch: Option<WebGpuScratchImage>,
 }
 
 impl VulkanContext {
@@ -401,6 +428,7 @@ impl VulkanContext {
             external_memory_fd_fn,
             staging: None,
             readback: None,
+            webgpu_scratch: None,
         })
     }
 
@@ -415,17 +443,39 @@ impl VulkanContext {
         }
     }
 
-    /// OpenXR スワップチェーンの対応形式から UNORM 優先（次点 SRGB）で形式を選ぶ。
+    /// OpenXR スワップチェーンの対応形式から sRGB 優先で形式を選ぶ。
+    ///
+    /// 2D パネルと WebGL DMA-BUF の内容は sRGB 符号化済みのバイト列であり、
+    /// UNORM スワップチェーンではランタイムに線形値として扱われて再符号化され
+    /// 明るくなる。同じ符号化の sRGB スワップチェーンに置けば、ランタイムは
+    /// その符号化を前提に扱う。RGBA 配置を先に挙げるのは、2D パネルの転送元と
+    /// WebGL DMA-BUF（ABGR fourcc）が RGBA 順のためで、従来の UNORM 優先順位から
+    /// 符号化の優先順位だけを入れ替えたものである。
+    /// ランタイムが sRGB 形式を広告しない場合だけ UNORM へ寄せ、警告は1回だけ出す。
+    /// `XR_COLOR_UNORM_SWAPCHAIN` が設定されているときは検証用に UNORM を優先する。
     pub(super) fn pick_swapchain_format(formats: &[u32]) -> Result<vk::Format, Error> {
         info!("[xr-shell] Vulkan スワップチェーン対応形式: {:?}", formats);
-        let preferred = [
-            vk::Format::R8G8B8A8_UNORM,
-            vk::Format::B8G8R8A8_UNORM,
-            vk::Format::R8G8B8A8_SRGB,
-            vk::Format::B8G8R8A8_SRGB,
-        ];
+        let force_unorm = force_unorm_swapchain();
+        let preferred = if force_unorm {
+            [
+                vk::Format::R8G8B8A8_UNORM,
+                vk::Format::B8G8R8A8_UNORM,
+                vk::Format::R8G8B8A8_SRGB,
+                vk::Format::B8G8R8A8_SRGB,
+            ]
+        } else {
+            [
+                vk::Format::R8G8B8A8_SRGB,
+                vk::Format::B8G8R8A8_SRGB,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::Format::B8G8R8A8_UNORM,
+            ]
+        };
         for fmt in preferred {
             if formats.contains(&(fmt.as_raw() as u32)) {
+                if !force_unorm && !is_srgb_format(fmt) {
+                    warn_srgb_swapchain_unavailable_once();
+                }
                 return Ok(fmt);
             }
         }
@@ -434,41 +484,48 @@ impl VulkanContext {
         )))
     }
 
-    /// WebGPU レイヤーのカラー形式と一致するスワップチェーン形式を優先して選択する。
+    /// WebGPU レイヤーのスワップチェーン形式を、ページ形式と同じビット配置の
+    /// sRGB 形式を優先して選択する。
+    ///
+    /// ページテクスチャのバイト列は表示意図通りに符号化済みであり、UNORM の
+    /// スワップチェーンではランタイムに線形値として扱われて再符号化され明るくなる。
+    /// 同じビット配置の sRGB 形式に置けば、ランタイムはその符号化を前提に扱う。
+    /// ランタイムが sRGB 形式を広告しない場合だけ UNORM へ寄せ、警告は1回だけ出す。
+    /// `XR_COLOR_UNORM_SWAPCHAIN` が設定されているときは検証用に UNORM を優先する。
     pub(super) fn pick_webgpu_swapchain_format(
         formats: &[u32],
         color_format: WebGpuTextureFormat,
     ) -> Result<vk::Format, Error> {
-        let preferred = match color_format {
-            WebGpuTextureFormat::Bgra8Unorm => [
-                vk::Format::B8G8R8A8_UNORM,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::Format::B8G8R8A8_SRGB,
-                vk::Format::R8G8B8A8_SRGB,
-            ],
-            WebGpuTextureFormat::Bgra8UnormSrgb => [
+        let (same_srgb, other_srgb, same_unorm, other_unorm) = match color_format {
+            WebGpuTextureFormat::Bgra8Unorm | WebGpuTextureFormat::Bgra8UnormSrgb => (
                 vk::Format::B8G8R8A8_SRGB,
                 vk::Format::R8G8B8A8_SRGB,
                 vk::Format::B8G8R8A8_UNORM,
                 vk::Format::R8G8B8A8_UNORM,
-            ],
-            WebGpuTextureFormat::Rgba8Unorm => [
-                vk::Format::R8G8B8A8_UNORM,
-                vk::Format::B8G8R8A8_UNORM,
-                vk::Format::R8G8B8A8_SRGB,
-                vk::Format::B8G8R8A8_SRGB,
-            ],
-            WebGpuTextureFormat::Rgba8UnormSrgb => [
+            ),
+            WebGpuTextureFormat::Rgba8Unorm | WebGpuTextureFormat::Rgba8UnormSrgb => (
                 vk::Format::R8G8B8A8_SRGB,
                 vk::Format::B8G8R8A8_SRGB,
                 vk::Format::R8G8B8A8_UNORM,
                 vk::Format::B8G8R8A8_UNORM,
-            ],
+            ),
+        };
+        let force_unorm = force_unorm_swapchain();
+        let preferred = if force_unorm {
+            [same_unorm, other_unorm, same_srgb, other_srgb]
+        } else {
+            [same_srgb, other_srgb, same_unorm, other_unorm]
         };
         for fmt in preferred {
             if formats.contains(&(fmt.as_raw() as u32)) {
+                if !force_unorm && !is_srgb_format(fmt) {
+                    warn_srgb_swapchain_unavailable_once();
+                }
                 return Ok(fmt);
             }
+        }
+        if !force_unorm {
+            warn_srgb_swapchain_unavailable_once();
         }
         Self::pick_swapchain_format(formats)
     }
@@ -975,6 +1032,14 @@ impl VulkanContext {
     }
 
     /// WebGPU レイヤー（`2d-array` または左右連結 `2d`）を OpenXR スワップチェーンへ転送する（Y 反転なし）。
+    ///
+    /// ビット配置（BGRA/RGBA）とサイズが合えば形式名（UNORM/sRGB）の違いに依らず
+    /// 生ビットコピーで移す。UNORM から sRGB への blit は sRGB 変換を行って
+    /// バイト列を変えてしまうため、ここを通す必要がある。
+    /// 配置かサイズが合わない場合は、スワップチェーンと同じ配置・サイズで
+    /// 符号化（UNORM/sRGB）は転送元に合わせた作業用画像へ blit してから
+    /// 生コピーする2段転送を使う。`XR_COLOR_FORCE_BLIT_FALLBACK` が設定されて
+    /// いるときは、一致する場合も検証用に2段転送を強制する。
     pub(super) fn copy_webgpu_layer_to_swapchain(
         &mut self,
         src: &ExportedOpaqueImage,
@@ -984,6 +1049,55 @@ impl VulkanContext {
         right_extent: (u32, u32),
     ) -> Result<(), String> {
         let dst_image = vk::Image::from_raw(swapchain_image);
+        let (left_w, left_h) = left_extent;
+        let (right_w, right_h) = right_extent;
+        // BGRA 同士・RGBA 同士のときだけ生コピーできる。配置が違えば
+        // 生コピーは R/B を無言で入れ替えるため、判定は明示的に分ける。
+        let same_channel_order = has_same_channel_order(src.format, swapchain_format);
+        let force_fallback = force_blit_fallback();
+        let size_and_order_match = if src.array_layers >= 2 {
+            same_channel_order
+                && src.width == left_w
+                && src.height == left_h
+                && src.width == right_w
+                && src.height == right_h
+        } else {
+            let half_w = (src.width / 2).max(1);
+            same_channel_order
+                && half_w == left_w
+                && src.height == left_h
+                && (src.width - half_w) == right_w
+                && src.height == right_h
+        };
+        let exact_match = size_and_order_match && !force_fallback;
+        let (scratch_image, scratch_w, scratch_h) = if exact_match {
+            (None, 0, 0)
+        } else {
+            let scratch_format =
+                scratch_format_for(swapchain_format, src.format).ok_or_else(|| {
+                    format!(
+                        "作業用画像の形式を決められないスワップチェーン形式: {}",
+                        swapchain_format.as_raw()
+                    )
+                })?;
+            let scratch_w = left_w + right_w;
+            let scratch_h = left_h.max(right_h).max(1);
+            let image = self.ensure_webgpu_scratch(scratch_w, scratch_h, scratch_format)?;
+            static FALLBACK_LOGGED: std::sync::Once = std::sync::Once::new();
+            FALLBACK_LOGGED.call_once(|| {
+                info!(
+                    "[xr-shell] WebGPU 転送で作業用画像フォールバックを使用: src_format={} swapchain_format={} scratch={}x{} format={} forced={}",
+                    src.format.as_raw(),
+                    swapchain_format.as_raw(),
+                    scratch_w,
+                    scratch_h,
+                    scratch_format.as_raw(),
+                    force_fallback
+                );
+            });
+            (Some(image), scratch_w, scratch_h)
+        };
+        let blit_dst_image = scratch_image.unwrap_or(dst_image);
         self.submit_and_wait(|device, cmd| {
             // wgpu 側の `SyncXrLayer` が `TRANSFER_SRC_OPTIMAL` へ遷移済みのため、
             // 内容を破棄する `UNDEFINED` ではなく `TRANSFER_SRC_OPTIMAL` 同士のメモリバリアを張る。
@@ -1011,16 +1125,24 @@ impl VulkanContext {
                 vk::PipelineStageFlags::TRANSFER,
                 1,
             );
-
-            let (left_w, left_h) = left_extent;
-            let (right_w, right_h) = right_extent;
+            if let Some(scratch) = scratch_image {
+                // 作業用画像の中身はフレームを跨いで使わないため、遷移元は常に
+                // `UNDEFINED` でよい（前回のレイアウトが何であれ中身を捨てられる）。
+                transition_image_layout(
+                    device,
+                    cmd,
+                    scratch,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    1,
+                );
+            }
 
             if src.array_layers >= 2 {
-                let exact_match = src.format == swapchain_format
-                    && src.width == left_w
-                    && src.height == left_h
-                    && src.width == right_w
-                    && src.height == right_h;
                 if exact_match {
                     let regions = [
                         vk::ImageCopy::default()
@@ -1150,7 +1272,7 @@ impl VulkanContext {
                             cmd,
                             src.image,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            dst_image,
+                            blit_dst_image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &blits,
                             vk::Filter::LINEAR,
@@ -1159,11 +1281,6 @@ impl VulkanContext {
                 }
             } else {
                 let half_w = (src.width / 2).max(1);
-                let exact_match = src.format == swapchain_format
-                    && half_w == left_w
-                    && src.height == left_h
-                    && (src.width - half_w) == right_w
-                    && src.height == right_h;
                 if exact_match {
                     let region = vk::ImageCopy::default()
                         .src_subresource(vk::ImageSubresourceLayers {
@@ -1271,13 +1388,63 @@ impl VulkanContext {
                             cmd,
                             src.image,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            dst_image,
+                            blit_dst_image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &blits,
                             vk::Filter::LINEAR,
                         );
                     }
                 }
+            }
+
+            if let Some(scratch) = scratch_image {
+                transition_image_layout(
+                    device,
+                    cmd,
+                    scratch,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    1,
+                );
+                let region = vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .extent(vk::Extent3D {
+                        width: scratch_w,
+                        height: scratch_h,
+                        depth: 1,
+                    });
+                // SAFETY: 作業用画像とスワップチェーンは同じビット配置の互換形式で、
+                // ともに適切なレイアウトかつ範囲内。互換形式同士のコピーは無変換。
+                unsafe {
+                    device.cmd_copy_image(
+                        cmd,
+                        scratch,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        std::slice::from_ref(&region),
+                    );
+                }
+                // 使用後は `TRANSFER_SRC_OPTIMAL` のまま残す。次回冒頭の
+                // `oldLayout = UNDEFINED` の遷移が中身を捨てるため、戻しバリアは不要
+                // （`newLayout` に `UNDEFINED` は指定できない）。
             }
 
             transition_image_layout(
@@ -1296,6 +1463,9 @@ impl VulkanContext {
     }
 
     /// 診断用: スワップチェーン画像の指定 3 座標を読み戻す（常に RGBA 順で返す）。
+    ///
+    /// 形式が sRGB でもタクセルバイトはそのまま返るため、分類は
+    /// UNORM/sRGB の別ではなくビット配置（BGRA/RGBA）だけで決まる。
     pub(super) fn readback_three_pixels(
         &mut self,
         swapchain_image: u64,
@@ -1417,6 +1587,91 @@ impl VulkanContext {
         Ok(())
     }
 
+    /// 作業用画像が指定のサイズ・形式で揃っていることを保証し、画像を返す。
+    ///
+    /// 前フレームの GPU 作業は `submit_and_wait` で完了済みのため、
+    /// サイズ・形式が変わったときの旧画像の破棄も安全である。
+    fn ensure_webgpu_scratch(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<vk::Image, String> {
+        if let Some(scratch) = &self.webgpu_scratch {
+            if scratch.width == width && scratch.height == height && scratch.format == format {
+                return Ok(scratch.image);
+            }
+        }
+        if let Some(old) = self.webgpu_scratch.take() {
+            old.destroy(&self.device);
+        }
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: `self.device` は有効な論理デバイス、`image_info` は妥当。
+        let image = unsafe { self.device.create_image(&image_info, None) }
+            .map_err(|e| format!("vkCreateImage(WebGpuScratch) 失敗: {e:?}"))?;
+        // SAFETY: `image` は直前に作成した有効なハンドル。
+        let reqs = unsafe { self.device.get_image_memory_requirements(image) };
+        let Some(mem_type_index) = find_memory_type(
+            &self.mem_props,
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .or_else(|| {
+            find_memory_type(&self.mem_props, reqs.memory_type_bits, vk::MemoryPropertyFlags::empty())
+        }) else {
+            // SAFETY: 確保失敗時の片付け。
+            unsafe { self.device.destroy_image(image, None) };
+            return Err("WebGpuScratch に適合するメモリ型が無い".into());
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_type_index);
+        // SAFETY: `alloc_info` は `reqs` と画像の要求に従う妥当な値。
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(e) => {
+                // SAFETY: 確保失敗時の片付け。
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(format!("vkAllocateMemory(WebGpuScratch) 失敗: {e:?}"));
+            },
+        };
+        // SAFETY: `image` と `memory` は互換かつ未バインド。
+        if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+            // SAFETY: バインド失敗時の片付け。
+            unsafe {
+                self.device.free_memory(memory, None);
+                self.device.destroy_image(image, None);
+            }
+            return Err(format!("vkBindImageMemory(WebGpuScratch) 失敗: {e:?}"));
+        }
+        info!(
+            "[xr-shell] WebGPU 作業用画像を作成: {width}x{height} format={}",
+            format.as_raw()
+        );
+        self.webgpu_scratch = Some(WebGpuScratchImage {
+            image,
+            memory,
+            width,
+            height,
+            format,
+        });
+        Ok(image)
+    }
+
     fn ensure_staging(&mut self, required: vk::DeviceSize) -> Result<(), String> {
         let needs_alloc = self
             .staging
@@ -1466,6 +1721,9 @@ impl Drop for VulkanContext {
             }
             if let Some(buf) = self.readback.take() {
                 buf.destroy(&self.device);
+            }
+            if let Some(scratch) = self.webgpu_scratch.take() {
+                scratch.destroy(&self.device);
             }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.command_pool, None);
@@ -1546,6 +1804,78 @@ fn is_bgra_format(format: vk::Format) -> bool {
         format,
         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
     )
+}
+
+/// UNORM/sRGB の別を問わず、BGRA 同士・RGBA 同士だけを同一ビット配置とみなす。
+fn has_same_channel_order(a: vk::Format, b: vk::Format) -> bool {
+    matches!(
+        (a, b),
+        (
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        ) | (
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB
+        )
+    )
+}
+
+/// 作業用画像の形式を決める。チャンネル配置はスワップチェーン形式に、
+/// UNORM/sRGB の別は転送元の形式に一致させる。
+///
+/// blit は転送元と同じ符号化の間で行うため sRGB デコード／エンコードが起きず、
+/// 作業用画像からスワップチェーンへの生コピーはビット配置互換の間で無変換で移る。
+fn scratch_format_for(swapchain_format: vk::Format, src_format: vk::Format) -> Option<vk::Format> {
+    let srgb = is_srgb_format(src_format);
+    match (swapchain_format, srgb) {
+        (vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB, true) => {
+            Some(vk::Format::B8G8R8A8_SRGB)
+        },
+        (vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB, false) => {
+            Some(vk::Format::B8G8R8A8_UNORM)
+        },
+        (vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB, true) => {
+            Some(vk::Format::R8G8B8A8_SRGB)
+        },
+        (vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB, false) => {
+            Some(vk::Format::R8G8B8A8_UNORM)
+        },
+        _ => None,
+    }
+}
+
+/// `XR_COLOR_UNORM_SWAPCHAIN` が `1` / `on` / `true` のときだけ有効（既定は無効）。
+/// WebGPU スワップチェーンを従来の UNORM 優先へ戻す検証用に使う。
+fn force_unorm_swapchain() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("XR_COLOR_UNORM_SWAPCHAIN").as_deref(),
+            Ok("1") | Ok("on") | Ok("true")
+        )
+    })
+}
+
+/// `XR_COLOR_FORCE_BLIT_FALLBACK` が `1` / `on` / `true` のときだけ有効（既定は無効）。
+/// WebGPU 転送で一致する場合も作業用画像経由の2段転送を強制する検証用スイッチ。
+fn force_blit_fallback() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("XR_COLOR_FORCE_BLIT_FALLBACK").as_deref(),
+            Ok("1") | Ok("on") | Ok("true")
+        )
+    })
+}
+
+/// sRGB スワップチェーン形式が広告されていない旨を1回だけ警告する。
+fn warn_srgb_swapchain_unavailable_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        warn!(
+            "[xr-shell] ランタイムが sRGB スワップチェーン形式を広告していないため UNORM へフォールバックする"
+        );
+    });
 }
 
 fn is_srgb_format(format: vk::Format) -> bool {
