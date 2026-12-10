@@ -139,6 +139,16 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
             )));
         }
 
+        // > DynamicsCompressorNode
+        // > All AudioParams of this node have automationRate constraints: they MUST be "k-rate".
+        if automation_rate == AutomationRate::A_rate &&
+            self.node_type == AudioNodeType::DynamicsCompressionNode
+        {
+            return Err(Error::InvalidState(Some(
+                "This AudioParam must be \"k-rate\"".into(),
+            )));
+        }
+
         self.automation_rate.set(automation_rate);
         self.message_node(AudioNodeMessage::SetParamRate(
             self.param,

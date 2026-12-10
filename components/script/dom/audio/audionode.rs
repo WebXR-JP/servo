@@ -322,6 +322,11 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
                     "StereoPannerNode channel count cannot be greater than 2".into(),
                 )));
             },
+            EventTargetTypeId::AudioNode(AudioNodeTypeId::DynamicsCompressorNode) if value > 2 => {
+                return Err(Error::NotSupported(Some(
+                    "DynamicsCompressorNode channel count cannot be greater than 2".into(),
+                )));
+            },
             EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelMergerNode) => {
                 return Err(Error::InvalidState(Some(
                     "Cannot change channel count of a ChannelMergerNode".into(),
@@ -381,6 +386,13 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
             )) if value == ChannelCountMode::Max => {
                 return Err(Error::NotSupported(Some(
                     "StereoPannerNode channel count mode cannot be \"max\"".into(),
+                )));
+            },
+            EventTargetTypeId::AudioNode(AudioNodeTypeId::DynamicsCompressorNode)
+                if value == ChannelCountMode::Max =>
+            {
+                return Err(Error::NotSupported(Some(
+                    "DynamicsCompressorNode channel count mode cannot be \"max\"".into(),
                 )));
             },
             EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelMergerNode) => {
