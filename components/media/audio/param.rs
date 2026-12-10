@@ -28,6 +28,8 @@ pub enum ParamType {
     Ratio,
     Attack,
     Release,
+    /// The AudioParam of an `AudioWorkletNode` at this descriptor index.
+    Worklet(u32),
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]

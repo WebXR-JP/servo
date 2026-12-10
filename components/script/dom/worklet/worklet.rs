@@ -27,6 +27,7 @@ use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
 use malloc_size_of::malloc_size_of_is_0;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, Origin, PreloadedResources, RequestClient};
 use rustc_hash::FxHashMap;
@@ -102,7 +103,7 @@ pub(crate) struct Worklet {
 }
 
 impl Worklet {
-    fn new_inherited(
+    pub(crate) fn new_inherited(
         window: &Window,
         global_type: WorkletGlobalScopeType,
         thread_pool_constructor: Box<dyn FnOnce() -> Rc<dyn WorkletThreadPool>>,
@@ -178,6 +179,10 @@ impl WorkletMethods<crate::DomTypeHolder> for Worklet {
         debug!("Adding Worklet module {}.", module_url_record);
 
         let global_scope = self.window.as_global_scope();
+        // Resolve a blob URL against the outside settings now: the worklet
+        // global has an opaque origin and cannot claim the window's blob.
+        let module_url_record =
+            ensure_blob_referenced_by_url_is_kept_alive(global_scope, module_url_record);
 
         let pending_tasks_struct = PendingTasksStruct::new();
 
@@ -222,7 +227,7 @@ pub(crate) struct WorkletId(#[no_trace] Uuid);
 malloc_size_of_is_0!(WorkletId);
 
 impl WorkletId {
-    fn new() -> WorkletId {
+    pub(super) fn new() -> WorkletId {
         WorkletId(Uuid::new_v4())
     }
 }
@@ -238,7 +243,7 @@ impl PendingTasksStruct {
         )))
     }
 
-    fn set_counter_to(&self, value: isize) -> isize {
+    pub(super) fn set_counter_to(&self, value: isize) -> isize {
         self.0.swap(value, Ordering::AcqRel)
     }
 
@@ -261,7 +266,7 @@ pub trait WorkletThreadPool: JSTraceable {
         global_type: WorkletGlobalScopeType,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -394,7 +399,7 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
         global_type: WorkletGlobalScopeType,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -450,10 +455,10 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
 }
 
 /// A task which can be performed in the context of a [`WorkletGlobalScope`].
-type WorkletTask = Box<dyn FnOnce(&mut JSContext, &WorkletGlobalScope) + Send>;
+pub(crate) type WorkletTask = Box<dyn FnOnce(&mut JSContext, &WorkletGlobalScope) + Send>;
 
 /// The data messages sent to worklet threads
-enum WorkletData {
+pub(super) enum WorkletData {
     Task(WorkletId, WorkletTask),
     StartSwapRoles(Sender<WorkletData>),
     FinishSwapRoles(Swapper<WorkletThreadRole>),
@@ -470,7 +475,7 @@ pub(crate) enum WorkletControl {
         global_type: WorkletGlobalScopeType,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
-        script_url: ServoUrl,
+        script_url: UrlWithBlobClaim,
         policy_container: Arc<PolicyContainer>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
@@ -486,7 +491,7 @@ pub(crate) enum WorkletControl {
 /// ownership using Rust's types, and use atomic swapping to exchange
 /// them between worklet threads. This ensures that each thread pool has
 /// exactly one primary, one hot backup and one cold backup.
-struct WorkletThreadRole {
+pub(super) struct WorkletThreadRole {
     receiver: Receiver<WorkletData>,
     sender: Sender<WorkletData>,
     is_hot_backup: bool,
@@ -746,139 +751,6 @@ impl WorkletThread {
         }
     }
 
-    /// Fetch and invoke a worklet script.
-    /// <https://html.spec.whatwg.org/multipage/#fetch-a-worklet-script-graph>
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_and_invoke_a_worklet_script(
-        &self,
-        global_scope: &WorkletGlobalScope,
-        pipeline_id: PipelineId,
-        origin: ImmutableOrigin,
-        script_url: ServoUrl,
-        policy_container: Arc<PolicyContainer>,
-        credentials: RequestCredentials,
-        pending_tasks_struct: PendingTasksStruct,
-        promise: TrustedPromise,
-        cx: &mut JSContext,
-    ) {
-        debug!("Fetching from {}.", script_url);
-        // TODO: Settings object?
-
-        // TODO: Fetch the script asynchronously?
-        // TODO: Caching.
-        let global = global_scope.upcast::<GlobalScope>();
-
-        // Step 1. Let requestURL be request's URL.
-        let request_client = RequestClient {
-            preloaded_resources: PreloadedResources::default(),
-            policy_container,
-            origin: Origin::Origin(origin),
-            is_nested_browsing_context: global.is_nested_browsing_context(),
-            insecure_requests_policy: global.insecure_requests_policy(),
-            has_trustworthy_ancestor_origin: global.has_trustworthy_ancestor_origin(),
-            network_partition_key: None,
-        };
-
-        // Step 2. If moduleResponsesMap[requestURL] is "fetching", wait in parallel until that entry's value changes, then queue a task on the networking task source to proceed with running the following steps.
-        // NOTE: We do not perform the Step 2 because Worklet currently does not implement a `module responses map`
-        // <https://html.spec.whatwg.org/multipage/#concept-worklet-module-responses-map>
-
-        // `fetch_a_module_script_graph` requires the `on_complete` closure to be cloneable
-        // therefore, we wrap the TrustedPromise in an Rc to make it cloneable and RefCell allows calling `reject_task` and `resolve_task`
-        let promise_task = Rc::new(RefCell::new(Some(promise)));
-        let script_thread_sender = self.global_init.to_script_thread_sender.clone();
-        let rooted_global = DomRoot::from_ref(global);
-        let script_url = ensure_blob_referenced_by_url_is_kept_alive(global, script_url);
-
-        // NOTE: We implement the rest of the steps in AddModule here
-        // <https://html.spec.whatwg.org/multipage/#dom-worklet-addmodule>
-        // Step 6.4. For each workletGlobalScope of workletInstance's global scopes,
-        // queue a global task on the networking task source given workletGlobalScope to fetch a worklet script graph given moduleURLRecord,
-        // outsideSettings, workletInstance's worklet destination type, options["credentials"], workletGlobalScope's relevant settings object,
-        // workletInstance's module responses map, and the following steps given script:
-        fetch_a_module_script_graph(
-            cx,
-            global,
-            script_url,
-            request_client,
-            Destination::PaintWorklet,
-            global.get_referrer(),
-            credentials.convert(),
-            Some(IntroductionType::WORKLET),
-            move |cx, module_tree| {
-                match module_tree {
-                    // Step 6.4.1. If script is null:
-                    None => {
-                        debug!("Failed to load script.");
-
-                        reject_promise(
-                            &pending_tasks_struct,
-                            promise_task.borrow_mut(),
-                            script_thread_sender.clone(),
-                        );
-                    },
-                    Some(script) => {
-                        let mut realm = enter_auto_realm(cx, &*rooted_global);
-                        let cx = &mut realm.current_realm();
-
-                        // Step 6.4.2. If script's error to rethrow is not null:
-                        // NOTE: The `AddModule` specification in the Step 6.4.2.1.1.2. requires the promise to be rejected with the script's "rethrow error".
-                        // However, the `JSVal` from `rethrow_error` cannot be used with the `promise_task` here because they are from different runtimes.
-                        // So we throw an AbortError instead.
-                        if script.has_rethrow_error() {
-                            // Step 6.4.2.1. and its substeps are handled by `reject_promise` function
-                            reject_promise(
-                                &pending_tasks_struct,
-                                promise_task.borrow_mut(),
-                                script_thread_sender.clone(),
-                            );
-
-                            // Step 6.4.2.2. Abort these steps.
-                            return;
-                        }
-
-                        // Step 6.4.4. Run a module script given script.
-                        let module = RootedTraceableBox::new(script);
-                        rooted_global.run_a_module_script(cx, module, false);
-
-                        // NOTE: we are treating all negative values as -1
-                        // Step 6.4.5.1. If pendingTasks is not −1:
-                        // Step 6.4.5.1.1. Set pendingTasks to pendingTasks − 1.
-                        let old_counter = pending_tasks_struct.decrement_counter_by(1);
-                        // Step Step 6.4.5.1.2. If pendingTasks is 0 then, resolve promise.
-                        if old_counter == 1 {
-                            debug!("Resolving promise.");
-
-                            let msg = MainThreadScriptMsg::WorkletLoaded(pipeline_id);
-                            script_thread_sender
-                                .send(msg)
-                                .expect("Worklet thread outlived script thread.");
-
-                            let task = promise_task
-                                .borrow_mut()
-                                .take()
-                                .expect("promise_task must be consumed exactly once")
-                                .resolve_task(());
-
-                            let msg = CommonScriptMsg::Task(
-                                ScriptThreadEventCategory::WorkletEvent,
-                                Box::new(task),
-                                None,
-                                TaskSourceName::Networking,
-                            );
-
-                            // Step 6.4.5. Queue a global task on the networking task source given workletInstance's relevant global object to perform the following steps:
-                            let msg = MainThreadScriptMsg::Common(msg);
-                            script_thread_sender
-                                .send(msg)
-                                .expect("Worklet thread outlived script thread.");
-                        }
-                    },
-                }
-            },
-        );
-    }
-
     /// Run the steps for the `WorkletTask` for a given Worklet.
     fn perform_a_worklet_task(
         &self,
@@ -928,7 +800,7 @@ impl WorkletThread {
                     global_type,
                     base_url,
                 );
-                self.fetch_and_invoke_a_worklet_script(
+                fetch_and_invoke_a_worklet_script(
                     &global,
                     pipeline_id,
                     origin,
@@ -937,6 +809,8 @@ impl WorkletThread {
                     credentials,
                     pending_tasks_struct,
                     promise,
+                    Destination::PaintWorklet,
+                    self.global_init.to_script_thread_sender.clone(),
                     cx,
                 )
             },
@@ -951,6 +825,138 @@ impl WorkletThread {
             },
         }
     }
+}
+
+/// Fetch and invoke a worklet script.
+/// <https://html.spec.whatwg.org/multipage/#fetch-a-worklet-script-graph>
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fetch_and_invoke_a_worklet_script(
+    global_scope: &WorkletGlobalScope,
+    pipeline_id: PipelineId,
+    origin: ImmutableOrigin,
+    script_url: UrlWithBlobClaim,
+    policy_container: Arc<PolicyContainer>,
+    credentials: RequestCredentials,
+    pending_tasks_struct: PendingTasksStruct,
+    promise: TrustedPromise,
+    destination: Destination,
+    script_thread_sender: Sender<MainThreadScriptMsg>,
+    cx: &mut JSContext,
+) {
+    debug!("Fetching from {}.", script_url.url());
+    // TODO: Settings object?
+
+    // TODO: Fetch the script asynchronously?
+    // TODO: Caching.
+    let global = global_scope.upcast::<GlobalScope>();
+
+    // Step 1. Let requestURL be request's URL.
+    let request_client = RequestClient {
+        preloaded_resources: PreloadedResources::default(),
+        policy_container,
+        origin: Origin::Origin(origin),
+        is_nested_browsing_context: global.is_nested_browsing_context(),
+        insecure_requests_policy: global.insecure_requests_policy(),
+        has_trustworthy_ancestor_origin: global.has_trustworthy_ancestor_origin(),
+        network_partition_key: None,
+    };
+
+    // Step 2. If moduleResponsesMap[requestURL] is "fetching", wait in parallel until that entry's value changes, then queue a task on the networking task source to proceed with running the following steps.
+    // NOTE: We do not perform the Step 2 because Worklet currently does not implement a `module responses map`
+    // <https://html.spec.whatwg.org/multipage/#concept-worklet-module-responses-map>
+
+    // `fetch_a_module_script_graph` requires the `on_complete` closure to be cloneable
+    // therefore, we wrap the TrustedPromise in an Rc to make it cloneable and RefCell allows calling `reject_task` and `resolve_task`
+    let promise_task = Rc::new(RefCell::new(Some(promise)));
+    let rooted_global = DomRoot::from_ref(global);
+
+    // NOTE: We implement the rest of the steps in AddModule here
+    // <https://html.spec.whatwg.org/multipage/#dom-worklet-addmodule>
+    // Step 6.4. For each workletGlobalScope of workletInstance's global scopes,
+    // queue a global task on the networking task source given workletGlobalScope to fetch a worklet script graph given moduleURLRecord,
+    // outsideSettings, workletInstance's worklet destination type, options["credentials"], workletGlobalScope's relevant settings object,
+    // workletInstance's module responses map, and the following steps given script:
+    fetch_a_module_script_graph(
+        cx,
+        global,
+        script_url,
+        request_client,
+        destination,
+        global.get_referrer(),
+        credentials.convert(),
+        Some(IntroductionType::WORKLET),
+        move |cx, module_tree| {
+            match module_tree {
+                // Step 6.4.1. If script is null:
+                None => {
+                    debug!("Failed to load script.");
+
+                    reject_promise(
+                        &pending_tasks_struct,
+                        promise_task.borrow_mut(),
+                        script_thread_sender.clone(),
+                    );
+                },
+                Some(script) => {
+                    let mut realm = enter_auto_realm(cx, &*rooted_global);
+                    let cx = &mut realm.current_realm();
+
+                    // Step 6.4.2. If script's error to rethrow is not null:
+                    // NOTE: The `AddModule` specification in the Step 6.4.2.1.1.2. requires the promise to be rejected with the script's "rethrow error".
+                    // However, the `JSVal` from `rethrow_error` cannot be used with the `promise_task` here because they are from different runtimes.
+                    // So we throw an AbortError instead.
+                    if script.has_rethrow_error() {
+                        // Step 6.4.2.1. and its substeps are handled by `reject_promise` function
+                        reject_promise(
+                            &pending_tasks_struct,
+                            promise_task.borrow_mut(),
+                            script_thread_sender.clone(),
+                        );
+
+                        // Step 6.4.2.2. Abort these steps.
+                        return;
+                    }
+
+                    // Step 6.4.4. Run a module script given script.
+                    let module = RootedTraceableBox::new(script);
+                    rooted_global.run_a_module_script(cx, module, false);
+
+                    // NOTE: we are treating all negative values as -1
+                    // Step 6.4.5.1. If pendingTasks is not −1:
+                    // Step 6.4.5.1.1. Set pendingTasks to pendingTasks − 1.
+                    let old_counter = pending_tasks_struct.decrement_counter_by(1);
+                    // Step Step 6.4.5.1.2. If pendingTasks is 0 then, resolve promise.
+                    if old_counter == 1 {
+                        debug!("Resolving promise.");
+
+                        let msg = MainThreadScriptMsg::WorkletLoaded(pipeline_id);
+                        script_thread_sender
+                            .send(msg)
+                            .expect("Worklet thread outlived script thread.");
+
+                        let task = promise_task
+                            .borrow_mut()
+                            .take()
+                            .expect("promise_task must be consumed exactly once")
+                            .resolve_task(());
+
+                        let msg = CommonScriptMsg::Task(
+                            ScriptThreadEventCategory::WorkletEvent,
+                            Box::new(task),
+                            None,
+                            TaskSourceName::Networking,
+                        );
+
+                        // Step 6.4.5. Queue a global task on the networking task source given workletInstance's relevant global object to perform the following steps:
+                        let msg = MainThreadScriptMsg::Common(msg);
+                        script_thread_sender
+                            .send(msg)
+                            .expect("Worklet thread outlived script thread.");
+                    }
+                },
+            }
+        },
+    );
 }
 
 /// This function is an abstraction of steps 6.4.1.1 and 6.4.2.1 of the `AddModule` spec
@@ -989,15 +995,15 @@ pub(crate) fn reject_promise(
 /// An executor of worklet tasks
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) struct WorkletExecutor {
-    worklet_id: WorkletId,
+    pub(super) worklet_id: WorkletId,
     #[no_trace]
-    primary_sender: Sender<WorkletData>,
+    pub(super) primary_sender: Sender<WorkletData>,
     #[no_trace]
-    hot_backup_sender: Sender<WorkletData>,
+    pub(super) hot_backup_sender: Sender<WorkletData>,
     #[no_trace]
-    cold_backup_sender: Sender<WorkletData>,
+    pub(super) cold_backup_sender: Sender<WorkletData>,
     #[no_trace]
-    control_sender: Sender<WorkletControl>,
+    pub(super) control_sender: Sender<WorkletControl>,
 }
 
 impl WorkletExecutor {

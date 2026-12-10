@@ -8,6 +8,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use servo_media_streams::{MediaSocket, MediaStreamId};
 
 use crate::analyser_node::AnalyserNode;
+use crate::audio_worklet_node::AudioWorkletNode;
 use crate::audio_node::{AudioNodeEngine, AudioNodeInit, AudioNodeMessage, BlockInfo, ChannelInfo};
 use crate::biquad_filter_node::BiquadFilterNode;
 use crate::block::{Chunk, FRAMES_PER_BLOCK, Tick};
@@ -215,6 +216,7 @@ impl AudioRenderThread {
             AudioNodeInit::AudioBufferSourceNode(options) => {
                 Box::new(AudioBufferSourceNode::new(options, ch))
             },
+            AudioNodeInit::AudioWorkletNode(options) => Box::new(AudioWorkletNode::new(options, ch)),
             AudioNodeInit::BiquadFilterNode(options) => {
                 Box::new(BiquadFilterNode::new(options, ch, self.sample_rate))
             },

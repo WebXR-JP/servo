@@ -111,6 +111,9 @@ impl WorkletGlobalScope {
                 init,
                 closing,
             )),
+            WorkletGlobalScopeType::Audio => {
+                unreachable!("The AudioWorklet thread creates its global scope itself")
+            },
         };
 
         let mut realm = enter_auto_realm(cx, &*scope);
@@ -272,4 +275,6 @@ pub(crate) enum WorkletGlobalScopeType {
     Test,
     /// A paint worklet
     Paint,
+    /// An audio worklet
+    Audio,
 }

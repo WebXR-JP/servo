@@ -447,7 +447,9 @@ impl AudioGraph {
 
                 for (i, mut blocks) in blocks.drain(..).enumerate() {
                     if blocks.is_empty() {
-                        if mode == ChannelCountMode::Explicit {
+                        if curr.unconnected_input_is_empty() {
+                            chunk.blocks[i] = Block::empty();
+                        } else if mode == ChannelCountMode::Explicit {
                             // It's silence, but mix it anyway
                             chunk.blocks[i].mix(count, interpretation);
                         }

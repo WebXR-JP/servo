@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
@@ -95,6 +96,8 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::audio::audioworklet::AudioWorklet;
+use crate::dom::audioworkletthread::AudioWorkletThreadPool;
 
 pub(crate) enum BaseAudioContextOptions {
     AudioContext(RealTimeAudioContextOptions),
@@ -122,6 +125,8 @@ pub(crate) struct BaseAudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-destination>
     destination: MutNullableDom<AudioDestinationNode>,
     listener: MutNullableDom<AudioListener>,
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    audio_worklet: MutNullableDom<AudioWorklet>,
     /// Resume promises which are soon to be fulfilled by a queued task.
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
@@ -161,6 +166,7 @@ impl BaseAudioContext {
             audio_context_impl,
             destination: Default::default(),
             listener: Default::default(),
+            audio_worklet: Default::default(),
             in_flight_resume_promises_queue: Default::default(),
             pending_resume_promises: Default::default(),
             decode_resolvers: Default::default(),
@@ -173,6 +179,11 @@ impl BaseAudioContext {
     /// Tells whether this is an OfflineAudioContext or not.
     pub(crate) fn is_offline(&self) -> bool {
         false
+    }
+
+    /// The thread of the AudioWorklet, if `audioWorklet` was ever accessed.
+    pub(crate) fn audio_worklet_thread_pool(&self) -> Option<Rc<AudioWorkletThreadPool>> {
+        self.audio_worklet.get().map(|worklet| worklet.thread_pool())
     }
 
     pub(crate) fn audio_context_impl(&self) -> Arc<Mutex<AudioContext>> {
@@ -368,6 +379,14 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         let window = global.as_window();
         self.listener
             .or_init(|| AudioListener::new(cx, window, self))
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    fn AudioWorklet(&self, cx: &mut JSContext) -> DomRoot<AudioWorklet> {
+        let global = self.global();
+        let window = global.as_window();
+        self.audio_worklet
+            .or_init(|| AudioWorklet::new(cx, window, self.sample_rate))
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-onstatechange

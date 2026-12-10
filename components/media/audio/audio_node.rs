@@ -10,6 +10,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use servo_base::generic_channel::GenericCallback;
 use servo_media_streams::{MediaSocket, MediaStreamId};
 
+use crate::audio_worklet_node::AudioWorkletNodeOptions;
 use crate::biquad_filter_node::{BiquadFilterNodeMessage, BiquadFilterNodeOptions};
 use crate::block::{Block, Chunk, Tick};
 use crate::buffer_source_node::{AudioBufferSourceNodeMessage, AudioBufferSourceNodeOptions};
@@ -36,6 +37,7 @@ pub enum AudioNodeInit {
     BiquadFilterNode(BiquadFilterNodeOptions),
     AudioBuffer,
     AudioBufferSourceNode(AudioBufferSourceNodeOptions),
+    AudioWorkletNode(AudioWorkletNodeOptions),
     ChannelMergerNode(ChannelNodeOptions),
     ChannelSplitterNode,
     ConstantSourceNode(ConstantSourceNodeOptions),
@@ -64,6 +66,7 @@ pub enum AudioNodeType {
     BiquadFilterNode,
     AudioBuffer,
     AudioBufferSourceNode,
+    AudioWorkletNode,
     ChannelMergerNode,
     ChannelSplitterNode,
     ConstantSourceNode,
@@ -234,6 +237,12 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
 
     fn get_param(&mut self, _: ParamType) -> &mut Param {
         panic!("No params on node {:?}", self.node_type())
+    }
+
+    /// Whether an input with no connection is passed to `process()` as a
+    /// block with zero channels, rather than one silent channel.
+    fn unconnected_input_is_empty(&self) -> bool {
+        false
     }
 
     fn set_listenerdata(&mut self, _: Block) {
