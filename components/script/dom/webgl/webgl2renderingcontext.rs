@@ -302,19 +302,18 @@ impl WebGL2RenderingContext {
         ];
         let vao = self.current_vao(cx);
         for prog_attrib in program.active_attribs().iter() {
+            // gl_VertexID・gl_InstanceID などの組み込み変数は active attribute に含まれるが
+            // location を持たず、頂点属性の型照合の対象ではない（validate_for_draw と同じ扱い）。
+            let Some(location) = prog_attrib.location else {
+                continue;
+            };
             let attrib = handle_potential_webgl_error!(
                 self.base,
-                // TODO(#34300): remove unwrap
-                vao.get_vertex_attrib(prog_attrib.location.unwrap_or(u32::MAX))
-                    .ok_or(InvalidOperation),
+                vao.get_vertex_attrib(location).ok_or(InvalidOperation),
                 return
             );
 
-            // TODO(#34300): remove unwrap
-            let current_vertex_attrib = self.base.current_vertex_attribs()[prog_attrib
-                .location
-                .map(|l| l as usize)
-                .unwrap_or(usize::MAX)];
+            let current_vertex_attrib = self.base.current_vertex_attribs()[location as usize];
             // The base type comes from the call that set the attribute:
             //
             // https://registry.khronos.org/webgl/specs/latest/2.0/#ATTRIBUTE_TYPE_MATCH
