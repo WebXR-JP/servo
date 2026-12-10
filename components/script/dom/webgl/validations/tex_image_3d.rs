@@ -9,13 +9,13 @@ use servo_canvas_traits::webgl::{TexDataType, TexFormat};
 
 use super::WebGLValidator;
 use super::tex_image_2d::{
-    TexImageValidationError, bound_texture, validate_internal_format,
+    TexImageValidationError, bound_texture, valid_s3tc_dimension, validate_internal_format,
     validate_sub_image_compatibility, validate_tex_format_and_type,
 };
 use super::types::TexImageTarget;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
-use crate::dom::webgl::webgltexture::WebGLTexture;
+use crate::dom::webgl::webgltexture::{TexCompression, TexCompressionValidation, WebGLTexture};
 
 pub(crate) struct CommonTexImage3DValidator<'a> {
     context: &'a WebGLRenderingContext,
@@ -432,6 +432,270 @@ impl WebGLValidator for TexSubImage3DValidator<'_> {
             depth,
             format,
             data_type,
+        })
+    }
+}
+
+/// compressedTexImage3D・compressedTexSubImage3D の共通の検証結果。
+pub(crate) struct CompressedTexImage3DValidatorResult {
+    pub(crate) texture: DomRoot<WebGLTexture>,
+    pub(crate) target: TexImageTarget,
+    pub(crate) level: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) compression: TexCompression,
+}
+
+/// 圧縮形式の 1 層ぶんのブロック数 × 層数 × ブロックのバイト数が data の長さと一致するか。
+fn valid_compressed_data_len_3d(
+    data_len: usize,
+    width: u32,
+    height: u32,
+    depth: u32,
+    compression: &TexCompression,
+) -> bool {
+    let blocks_hor = width.div_ceil(compression.block_width as u32) as u64;
+    let blocks_ver = height.div_ceil(compression.block_height as u32) as u64;
+    let required = blocks_hor * blocks_ver * depth as u64 * compression.bytes_per_block as u64;
+    data_len as u64 == required
+}
+
+/// 圧縮形式の取得と、TEXTURE_3D の拒否・data の長さの検証。両関数で共通。
+fn validate_compression(
+    context: &WebGLRenderingContext,
+    target: TexImageTarget,
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    data_len: usize,
+) -> Result<TexCompression, TexImageValidationError> {
+    // GL_INVALID_ENUM: 対応していない圧縮形式（拡張が有効でないものを含む）。
+    let Some(compression) = context
+        .extension_manager()
+        .get_tex_compression_format(format)
+    else {
+        context.webgl_error(InvalidEnum);
+        return Err(TexImageValidationError::InvalidCompressionFormat);
+    };
+    // 対応している圧縮形式はどれも 3D の配置を持たない（2D 配列のみ）。
+    // texStorage3D の検証と同じく GL_INVALID_OPERATION にする。
+    if target == TexImageTarget::Texture3D {
+        context.webgl_error(InvalidOperation);
+        return Err(TexImageValidationError::InvalidTextureFormat);
+    }
+    // GL_INVALID_VALUE: imageSize が形式・大きさと合わない。
+    if !valid_compressed_data_len_3d(data_len, width, height, depth, &compression) {
+        context.webgl_error(InvalidValue);
+        return Err(TexImageValidationError::TextureFormatMismatch);
+    }
+    Ok(compression)
+}
+
+/// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+pub(crate) struct CompressedTexImage3DValidator<'a> {
+    common_validator: CommonTexImage3DValidator<'a>,
+    data_len: usize,
+}
+
+impl<'a> CompressedTexImage3DValidator<'a> {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        context: &'a WebGLRenderingContext,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        data_len: usize,
+    ) -> Self {
+        CompressedTexImage3DValidator {
+            common_validator: CommonTexImage3DValidator::new(
+                context,
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                depth,
+                border,
+            ),
+            data_len,
+        }
+    }
+}
+
+impl WebGLValidator for CompressedTexImage3DValidator<'_> {
+    type Error = TexImageValidationError;
+    type ValidatedOutput = CompressedTexImage3DValidatorResult;
+
+    fn validate(self) -> Result<Self::ValidatedOutput, TexImageValidationError> {
+        let context = self.common_validator.context;
+        let CommonTexImage3DValidatorResult {
+            texture,
+            target,
+            level,
+            internal_format,
+            width,
+            height,
+            depth,
+            border,
+        } = self.common_validator.validate()?;
+
+        // 圧縮形式では border は 0 のみ。
+        if border != 0 {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidBorder);
+        }
+
+        let compression = validate_compression(
+            context,
+            target,
+            internal_format.as_gl_constant(),
+            width,
+            height,
+            depth,
+            self.data_len,
+        )?;
+
+        // GL_INVALID_OPERATION: 拡張が定める大きさの制約に合わない。
+        let compression_valid = match compression.validation {
+            TexCompressionValidation::S3TC => {
+                valid_s3tc_dimension(level, width, compression.block_width as u32) &&
+                    valid_s3tc_dimension(level, height, compression.block_height as u32)
+            },
+            TexCompressionValidation::None => true,
+        };
+        if !compression_valid {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::TextureFormatMismatch);
+        }
+
+        Ok(CompressedTexImage3DValidatorResult {
+            texture,
+            target,
+            level,
+            width,
+            height,
+            depth,
+            compression,
+        })
+    }
+}
+
+/// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+pub(crate) struct CompressedTexSubImage3DValidator<'a> {
+    common_validator: CommonTexImage3DValidator<'a>,
+    xoffset: i32,
+    yoffset: i32,
+    zoffset: i32,
+    data_len: usize,
+}
+
+impl<'a> CompressedTexSubImage3DValidator<'a> {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        context: &'a WebGLRenderingContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        data_len: usize,
+    ) -> Self {
+        CompressedTexSubImage3DValidator {
+            common_validator: CommonTexImage3DValidator::new(
+                context, target, level, format, width, height, depth, 0,
+            ),
+            xoffset,
+            yoffset,
+            zoffset,
+            data_len,
+        }
+    }
+}
+
+impl WebGLValidator for CompressedTexSubImage3DValidator<'_> {
+    type Error = TexImageValidationError;
+    type ValidatedOutput = CompressedTexImage3DValidatorResult;
+
+    fn validate(self) -> Result<Self::ValidatedOutput, TexImageValidationError> {
+        let context = self.common_validator.context;
+        let CommonTexImage3DValidatorResult {
+            texture,
+            target,
+            level,
+            internal_format,
+            width,
+            height,
+            depth,
+            ..
+        } = self.common_validator.validate()?;
+
+        let compression = validate_compression(
+            context,
+            target,
+            internal_format.as_gl_constant(),
+            width,
+            height,
+            depth,
+            self.data_len,
+        )?;
+
+        // GL_INVALID_OPERATION: その level の画像がまだ定義されていない。
+        let Some(tex_info) = texture.image_info_for_target(&target, level) else {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::MissingBaseTexture);
+        };
+
+        // GL_INVALID_VALUE: オフセットが負、またはオフセット + 大きさが画像からはみ出す。
+        if self.xoffset < 0 ||
+            self.yoffset < 0 ||
+            self.zoffset < 0 ||
+            (self.xoffset as u64 + width as u64) > tex_info.width() as u64 ||
+            (self.yoffset as u64 + height as u64) > tex_info.height() as u64 ||
+            (self.zoffset as u64 + depth as u64) > tex_info.depth() as u64
+        {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidOffsets);
+        }
+
+        // GL_INVALID_OPERATION: format が画像の internal format と違う。
+        if compression.format != tex_info.internal_format() {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::TextureFormatMismatch);
+        }
+
+        // GL_INVALID_OPERATION: S3TC ではブロック境界に揃っていない更新を拒む。
+        if matches!(compression.validation, TexCompressionValidation::S3TC) {
+            let block_width = compression.block_width as u32;
+            let block_height = compression.block_height as u32;
+            let (xoffset, yoffset) = (self.xoffset as u32, self.yoffset as u32);
+            let aligned = xoffset.is_multiple_of(block_width) &&
+                yoffset.is_multiple_of(block_height) &&
+                (width.is_multiple_of(block_width) || xoffset + width == tex_info.width()) &&
+                (height.is_multiple_of(block_height) || yoffset + height == tex_info.height());
+            if !aligned {
+                context.webgl_error(InvalidOperation);
+                return Err(TexImageValidationError::TextureFormatMismatch);
+            }
+        }
+
+        Ok(CompressedTexImage3DValidatorResult {
+            texture,
+            target,
+            level,
+            width,
+            height,
+            depth,
+            compression,
         })
     }
 }

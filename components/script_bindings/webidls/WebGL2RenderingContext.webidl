@@ -349,18 +349,18 @@ interface mixin WebGL2RenderingContextBase
 
   //void compressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
   //                          GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, GLintptr offset);
-  //void compressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
-  //                          GLsizei height, GLsizei depth, GLint border, [AllowShared] ArrayBufferView srcData,
-  //                          optional GLuint srcOffset = 0, optional GLuint srcLengthOverride = 0);
+  undefined compressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                            GLsizei height, GLsizei depth, GLint border, /*[AllowShared]*/ ArrayBufferView srcData,
+                            optional GLuint srcOffset = 0, optional GLuint srcLengthOverride = 0);
 
   //void compressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
   //                             GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
   //                             GLenum format, GLsizei imageSize, GLintptr offset);
-  //void compressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
-  //                             GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
-  //                             GLenum format, [AllowShared] ArrayBufferView srcData,
-  //                             optional GLuint srcOffset = 0,
-  //                             optional GLuint srcLengthOverride = 0);
+  undefined compressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                               GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
+                               GLenum format, /*[AllowShared]*/ ArrayBufferView srcData,
+                               optional GLuint srcOffset = 0,
+                               optional GLuint srcLengthOverride = 0);
 
   /* Programs and shaders */
   [WebGLHandlesContextLoss] GLint getFragDataLocation(WebGLProgram program, DOMString name);

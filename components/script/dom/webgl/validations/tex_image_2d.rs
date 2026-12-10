@@ -662,7 +662,7 @@ pub(crate) struct CommonCompressedTexImage2DValidatorResult {
     pub(crate) compression: TexCompression,
 }
 
-fn valid_s3tc_dimension(level: u32, side_length: u32, block_size: u32) -> bool {
+pub(super) fn valid_s3tc_dimension(level: u32, side_length: u32, block_size: u32) -> bool {
     side_length.is_multiple_of(block_size) || (level > 0 && [0, 1, 2].contains(&side_length))
 }
 

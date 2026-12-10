@@ -56,8 +56,9 @@ use crate::dom::webgl::validations::tex_image_2d::{
     TexSubImage2DValidator, TexSubImage2DValidatorResult,
 };
 use crate::dom::webgl::validations::tex_image_3d::{
-    TexImage3DValidator, TexImage3DValidatorResult, TexSubImage3DValidator,
-    TexSubImage3DValidatorResult,
+    CompressedTexImage3DValidator, CompressedTexImage3DValidatorResult,
+    CompressedTexSubImage3DValidator, TexImage3DValidator, TexImage3DValidatorResult,
+    TexSubImage3DValidator, TexSubImage3DValidatorResult,
 };
 use crate::dom::webgl::vertexarrayobject::VertexAttribPointerKind;
 use crate::dom::webgl::webglactiveinfo::WebGLActiveInfo;
@@ -1808,6 +1809,150 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         self.base.compressed_tex_sub_image_2d(
             target, level, xoffset, yoffset, width, height, format, data,
         )
+    }
+
+    /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn CompressedTexImage3D(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        src_data: CustomAutoRooterGuard<ArrayBufferView>,
+        src_offset: u32,
+        src_length_override: u32,
+    ) {
+        // ArrayBufferView の版は PIXEL_UNPACK_BUFFER が bind されていると使えない。
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        let Some(data) = compressed_src_slice(no_gc, &src_data, src_offset, src_length_override)
+        else {
+            return self.base.webgl_error(InvalidValue);
+        };
+
+        let Ok(CompressedTexImage3DValidatorResult {
+            texture,
+            target,
+            level,
+            width,
+            height,
+            depth,
+            compression,
+        }) = CompressedTexImage3DValidator::new(
+            &self.base,
+            target,
+            level,
+            internal_format,
+            width,
+            height,
+            depth,
+            border,
+            data.len(),
+        )
+        .validate()
+        else {
+            return;
+        };
+
+        if texture.is_immutable() {
+            return self.base.webgl_error(InvalidOperation);
+        }
+
+        handle_potential_webgl_error!(
+            self.base,
+            texture.initialize(
+                target,
+                width,
+                height,
+                depth,
+                compression.format,
+                level,
+                Some(TexDataType::UnsignedByte)
+            )
+        );
+
+        self.base.send_command(WebGLCommand::CompressedTexImage3D {
+            target: target.as_gl_constant(),
+            level,
+            internal_format,
+            size: Size2D::new(width, height),
+            depth,
+            data: GenericSharedMemory::from_bytes(data).into(),
+        });
+
+        if let Some(fb) = self.base.bound_draw_framebuffer() {
+            fb.invalidate_texture(&texture);
+        }
+    }
+
+    /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+    #[expect(clippy::too_many_arguments)]
+    fn CompressedTexSubImage3D(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        src_data: CustomAutoRooterGuard<ArrayBufferView>,
+        src_offset: u32,
+        src_length_override: u32,
+    ) {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        let Some(data) = compressed_src_slice(no_gc, &src_data, src_offset, src_length_override)
+        else {
+            return self.base.webgl_error(InvalidValue);
+        };
+
+        let Ok(CompressedTexImage3DValidatorResult {
+            target,
+            level,
+            width,
+            height,
+            depth,
+            ..
+        }) = CompressedTexSubImage3DValidator::new(
+            &self.base,
+            target,
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            width,
+            height,
+            depth,
+            format,
+            data.len(),
+        )
+        .validate()
+        else {
+            return;
+        };
+
+        self.base.send_command(WebGLCommand::CompressedTexSubImage3D {
+            target: target.as_gl_constant(),
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            size: Size2D::new(width, height),
+            depth,
+            format,
+            data: GenericSharedMemory::from_bytes(data).into(),
+        });
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
@@ -5721,4 +5866,28 @@ impl WebGL2RenderingContextHelpers for WebGL2RenderingContext {
     fn is_webgl2_enabled(cx: &mut js::context::JSContext, global: HandleObject) -> bool {
         Self::is_webgl2_enabled(cx, global)
     }
+}
+
+/// compressedTex*3D の srcData から送る範囲を切り出す。
+///
+/// srcOffset と srcLengthOverride は要素単位（WebGL 2.0 §3.7.6）。srcLengthOverride が 0 なら
+/// srcOffset から末尾まで。範囲外なら None（呼び出し側で INVALID_VALUE）。
+fn compressed_src_slice<'a>(
+    no_gc: &'a NoGC,
+    src_data: &'a ArrayBufferView,
+    src_offset: u32,
+    src_length_override: u32,
+) -> Option<&'a [u8]> {
+    let elem_size = src_data.get_array_type().byte_size()?;
+    let bytes = src_data.as_slice_safe(no_gc).unwrap_or(&[]);
+    let start = (src_offset as usize).checked_mul(elem_size)?;
+    if start > bytes.len() {
+        return None;
+    }
+    let end = if src_length_override == 0 {
+        bytes.len()
+    } else {
+        start.checked_add((src_length_override as usize).checked_mul(elem_size)?)?
+    };
+    bytes.get(start..end)
 }

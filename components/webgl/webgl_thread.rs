@@ -2090,6 +2090,50 @@ impl WebGLImpl {
                     )
                 };
             },
+            WebGLCommand::CompressedTexImage3D {
+                target,
+                level,
+                internal_format,
+                size,
+                depth,
+                ref data,
+            } => unsafe {
+                gl.compressed_tex_image_3d(
+                    target,
+                    level as i32,
+                    internal_format as i32,
+                    size.width as i32,
+                    size.height as i32,
+                    depth as i32,
+                    0,
+                    data.len() as i32,
+                    data,
+                )
+            },
+            WebGLCommand::CompressedTexSubImage3D {
+                target,
+                level,
+                xoffset,
+                yoffset,
+                zoffset,
+                size,
+                depth,
+                format,
+                ref data,
+            } => unsafe {
+                gl.compressed_tex_sub_image_3d(
+                    target,
+                    level as i32,
+                    xoffset,
+                    yoffset,
+                    zoffset,
+                    size.width as i32,
+                    size.height as i32,
+                    depth as i32,
+                    format,
+                    glow::CompressedPixelUnpackData::Slice(data),
+                )
+            },
             WebGLCommand::TexStorage2D(target, levels, internal_format, width, height) => unsafe {
                 gl.tex_storage_2d(
                     target,
