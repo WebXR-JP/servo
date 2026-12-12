@@ -313,7 +313,7 @@ impl AudioRenderThread {
                     break_loop = true;
                 },
                 AudioRenderThreadMsg::GetCurrentTime(response) => {
-                    response.send(context.current_time).unwrap()
+                    let _ = response.send(context.current_time);
                 },
                 AudioRenderThreadMsg::MessageNode(id, msg) => {
                     context.graph.node_mut(id).message(msg, sample_rate)

@@ -165,7 +165,8 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
         }
         let (tx, rx) = mpsc::channel();
         self.message_node(AudioNodeMessage::GetParamValue(self.param, tx));
-        Finite::wrap(rx.recv().unwrap())
+        // There is no answer if the render thread is gone.
+        Finite::wrap(rx.recv().unwrap_or(self.default_value))
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-value>
