@@ -8,6 +8,11 @@
 //! 鍵は OS の資格情報ストアに置き、起動時に一度だけ取得してプロセス内で共有する。
 //! 資格情報ストアが使えない場合や鍵が無い場合は平文で書かず、そのファイルの
 //! 永続化を停止する。起動自体は継続する。
+//!
+//! 例外として Android では資格情報ストア連携（keyring の v1 API）が使えないため、
+//! 鍵をプロファイル直下の `session-key.bin`（0600）に置くフォールバックにする。
+//! トレードオフとして、プロファイル全体をコピーすると鍵も一緒に渡る点は、
+//! アプリ専用領域（app-private sandbox）内に閉じる前提で許容する。
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -68,7 +73,11 @@ const PROFILE_ID_FILE: &str = "session-profile-id";
 const PROFILE_LOCK_FILE: &str = "session-persistence.lock";
 /// プロファイル識別子のバイト長。鍵とは別物であり、鍵導出には使わない。
 const PROFILE_ID_LEN: usize = 16;
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "xrift-client";
+/// Android フォールバックの鍵ファイル名。プロファイル直下に 0600 で置く。
+#[cfg(target_os = "android")]
+const KEY_FILE: &str = "session-key.bin";
 
 /// 起動時・読み込み時の警告を出す。ロガー初期化前でも見えるよう、
 /// ロガーが無効な場合は stderr に出す。
@@ -81,6 +90,7 @@ fn warn_session(message: impl std::fmt::Display) {
 }
 
 /// 資格情報ストア上のアカウント名を作る。
+#[cfg(not(target_os = "android"))]
 fn account_name(profile_id: &str) -> String {
     format!("session-key:v1:{profile_id}")
 }
@@ -400,6 +410,7 @@ impl SessionPersistence {
 
     /// テスト用にこのプロファイルの鍵を資格情報ストアから削除する。
     #[cfg(any(test, feature = "test-util"))]
+    #[cfg(not(target_os = "android"))]
     pub fn delete_key_for_testing(&self) {
         let Some(dir) = self.config_dir.as_deref() else {
             return;
@@ -413,6 +424,20 @@ impl SessionPersistence {
         };
         if let Err(error) = entry.delete_credential() {
             warn_session(format!("テスト用鍵の削除に失敗した: {error}"));
+        }
+    }
+
+    /// テスト用にこのプロファイルの鍵ファイルを削除する（Android フォールバック用）。
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(target_os = "android")]
+    pub fn delete_key_for_testing(&self) {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return;
+        };
+        if let Err(error) = fs::remove_file(dir.join(KEY_FILE)) {
+            if error.kind() != ErrorKind::NotFound {
+                warn_session(format!("テスト用鍵ファイルの削除に失敗した: {error}"));
+            }
         }
     }
 }
@@ -450,10 +475,109 @@ fn acquire_profile_lock(config_dir: &Path) -> Option<File> {
     Some(file)
 }
 
+/// プロファイルに対応する鍵を取得する（Android フォールバック）。
+///
+/// keyring の v1 API は Android を未対応として拒否するため使えない。
+/// 代わりに鍵をプロファイル直下の `session-key.bin`（0600）に置く。
+/// 暗号化済みデータがあるのに鍵ファイルが無い・不正な場合は上書きせず `None` を返す。
+/// 暗号化データが無い場合は新規鍵を生成し、書き込み後に読み返して一致を確認する。
+/// プロファイル識別子は鍵のアカウント名には使わないが、生成と検証は維持する。
+#[cfg(target_os = "android")]
+fn load_key(config_dir: &Path) -> Option<[u8; KEY_LEN]> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let has_encrypted = [SessionFile::Cookies, SessionFile::AuthCache]
+        .iter()
+        .any(|file| file_looks_encrypted(config_dir, *file));
+    let _profile_id = load_or_create_profile_id(config_dir, has_encrypted)?;
+    let key_path = config_dir.join(KEY_FILE);
+
+    let existing = match fs::read(&key_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => {
+            warn_session(format!(
+                "鍵ファイルを読めないためセッションの永続化を停止する: {error}"
+            ));
+            return None;
+        },
+    };
+    if let Some(bytes) = existing {
+        if bytes.len() == KEY_LEN {
+            let mut key = [0u8; KEY_LEN];
+            key.copy_from_slice(&bytes);
+            log::info!("セッション永続化の鍵を用意した (session-key.bin)");
+            return Some(key);
+        }
+        if has_encrypted {
+            warn_session("暗号化済みデータに対応する鍵が不正なため上書きせず永続化を停止する");
+            return None;
+        }
+        // 暗号化データが無く鍵ファイルだけが不正な場合は作り直してよい。
+        if let Err(error) = fs::remove_file(&key_path) {
+            warn_session(format!(
+                "不正な鍵ファイルを削除できないためセッションの永続化を停止する: {error}"
+            ));
+            return None;
+        }
+    } else if has_encrypted {
+        warn_session("暗号化済みデータに対応する鍵ファイルが無いため上書きせず永続化を停止する");
+        return None;
+    }
+
+    let mut key = [0u8; KEY_LEN];
+    rand::fill(&mut key);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    match options.open(&key_path) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(&key).and_then(|()| file.flush()) {
+                warn_session(format!("鍵を保存できないためセッションの永続化を停止する: {error}"));
+                return None;
+            }
+        },
+        // プロファイルロック保持中のため競合は起きない想定だが、念のため読み直す。
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return match fs::read(&key_path) {
+                Ok(bytes) if bytes.len() == KEY_LEN => {
+                    let mut stored = [0u8; KEY_LEN];
+                    stored.copy_from_slice(&bytes);
+                    Some(stored)
+                },
+                _ => {
+                    warn_session("鍵ファイルが競合したが読み直せないためセッションの永続化を停止する");
+                    None
+                },
+            };
+        },
+        Err(error) => {
+            warn_session(format!("鍵を保存できないためセッションの永続化を停止する: {error}"));
+            return None;
+        },
+    }
+    // 保存直後に読み返し、同じ値であることを確認してから使う。
+    match fs::read(&key_path) {
+        Ok(stored) if stored == key => {
+            // 鍵そのものはログに出さず、用意できたことだけを記録する。
+            log::info!("セッション永続化の鍵を用意した (session-key.bin)");
+            Some(key)
+        },
+        Ok(_) => {
+            warn_session("保存した鍵と読み返した鍵が異なるためセッションの永続化を停止する");
+            None
+        },
+        Err(error) => {
+            warn_session(format!("保存した鍵を読めないためセッションの永続化を停止する: {error}"));
+            None
+        },
+    }
+}
+
 /// プロファイルに対応する鍵を取得する。取得できない場合は `None` を返す。
 ///
 /// 暗号化済みデータがあるのに鍵が無い場合は新規生成せず `None` を返す。
 /// 対応する鍵なしに作った鍵で上書きすると既存データを二度と読めなくなるためである。
+#[cfg(not(target_os = "android"))]
 fn load_key(config_dir: &Path) -> Option<[u8; KEY_LEN]> {
     if let Err(error) = keyring::Entry::store_status() {
         warn_session(format!("資格情報ストアが使えないためセッションの永続化を停止する: {error}"));
