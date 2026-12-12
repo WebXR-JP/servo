@@ -31,7 +31,7 @@ use super::graphics::{GraphicsProvider, GraphicsProviderMethods};
 use super::Backend;
 #[cfg(target_os = "windows")]
 use super::xr_copy;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 use super::graphics_egl;
 
 /// 移動前のログtarget。`mod.rs` にあった呼び出しの観測互換（`RUST_LOG` 絞り込み等）を保つ。
@@ -53,7 +53,7 @@ pub(super) enum PresentMode {
     #[cfg(target_os = "windows")]
     GpuCopy,
     /// EGLコピー経路。WebGLの文脈のテクスチャへ描き、`end_frame` でEGLImage経由でXR画像へ写す。
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
     EglImage,
 }
 
@@ -63,6 +63,10 @@ impl PresentMode {
     /// 実行中に環境変数を変えても反映しない。これは意図した設定契約の変更であり、
     /// 従来の層生成・end_frameのたびの再読込は行わない。自動フォールバックは追加しない。
     fn from_env() -> Self {
+        // Android は WebGL の文脈自体をランタイムへ渡すため、スワップチェーン画像へ
+        // 直接描く Import に固定する。EGLImage コピーは使わない。
+        #[cfg(target_os = "android")]
+        return Self::Import;
         #[cfg(target_os = "windows")]
         if std::env::var("XR_LAYER_MODE")
             .map(|v| v != "import")
@@ -70,7 +74,7 @@ impl PresentMode {
         {
             return Self::GpuCopy;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
         if std::env::var("XR_LAYER_MODE")
             .map(|v| v != "import")
             .unwrap_or(true)
@@ -129,6 +133,9 @@ impl Presenter {
             error!(target: OLD_LOG_TARGET, "[xr-debug] no surfman context for {context_id:?}");
             Error::NoMatchingDevice
         })?;
+        // Android の Import 経路は device/context を使わない（画像名を直接返す）。
+        #[cfg(target_os = "android")]
+        let _ = (&device, &context);
         let layer = present_layers.get_mut(&layer_id).ok_or_else(|| {
             // 移動前のtargetを保つ（W3で整理）。
             error!(target: OLD_LOG_TARGET, "[xr-debug] no openxr layer for {layer_id:?}");
@@ -160,28 +167,43 @@ impl Presenter {
                 }
                 layer.waited = true;
 
-                let color_surface_texture = match import.get_surface_texture(
-                    &layer.images,
-                    &layer.size,
-                    &device,
-                    context,
-                    image as usize,
-                ) {
-                    Ok(texture) => texture,
-                    Err(e) => {
-                        // 移動前のtargetを保つ（W3で整理）。
-                        error!(target: OLD_LOG_TARGET, "[xr-debug] get_surface_texture failed: {:?}", e);
-                        return Err(Error::BackendSpecific(format!(
-                            "Layer::get_surface_texture {:?}",
-                            e
-                        )));
-                    },
-                };
-                let color_texture = device.surface_texture_object(color_surface_texture);
-                let color_target = device.surface_gl_texture_target();
-                (color_texture, color_target)
+                // Android ではスワップチェーン画像そのものが WebGL 文脈の GL テクスチャである。
+                #[cfg(target_os = "android")]
+                {
+                    let _ = import;
+                    let name = layer.images.get(image as usize).copied().ok_or_else(|| {
+                        error!(target: OLD_LOG_TARGET, "[xr-debug] no swapchain image for {image}");
+                        Error::BackendSpecific(format!("swapchain image {image} が無い"))
+                    })?;
+                    let color_texture =
+                        std::num::NonZeroU32::new(name).map(gl::NativeTexture);
+                    (color_texture, gl::TEXTURE_2D)
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let color_surface_texture = match import.get_surface_texture(
+                        &layer.images,
+                        &layer.size,
+                        &device,
+                        context,
+                        image as usize,
+                    ) {
+                        Ok(texture) => texture,
+                        Err(e) => {
+                            // 移動前のtargetを保つ（W3で整理）。
+                            error!(target: OLD_LOG_TARGET, "[xr-debug] get_surface_texture failed: {:?}", e);
+                            return Err(Error::BackendSpecific(format!(
+                                "Layer::get_surface_texture {:?}",
+                                e
+                            )));
+                        },
+                    };
+                    let color_texture = device.surface_texture_object(color_surface_texture);
+                    let color_target = device.surface_gl_texture_target();
+                    (color_texture, color_target)
+                }
             },
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
             LayerPresent::EglImage(imported) => {
                 if let Err(e) = layer.swapchain.wait_image(openxr::Duration::INFINITE) {
                     // 移動前のtargetを保つ（W3で整理）。
@@ -250,7 +272,7 @@ impl Presenter {
         // E1では素面へ赤を描いて転送するため、contextsごと渡してbind切り替えを行う。
         match self.mode {
             PresentMode::Import => {},
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
             PresentMode::EglImage => {
                 // 描画確定後に、ページの描画先からXR画像へ写す。失敗してもpanicせず、
                 // その層の提出は前の画像のまま続ける。
@@ -353,7 +375,7 @@ enum LayerPresent {
     #[cfg(target_os = "windows")]
     GpuCopy(GpuCopyPresent),
     /// EGLImage経路。XR画像ごとにWebGLの文脈側のテクスチャを持つ。
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
     EglImage(graphics_egl::CopyLayer),
 }
 
@@ -369,6 +391,7 @@ impl ImportPresent {
         Self { surface_textures }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn get_surface_texture(
         &mut self,
         images: &[<Backend as Graphics>::SwapchainImage],
@@ -451,13 +474,16 @@ impl PresentLayer {
         // 形式と標本数はWindowsのGPUコピー経路だけが使う。
         #[cfg(not(target_os = "windows"))]
         let _ = (format, sample_count);
+        // Android の Import 経路は contexts/context_id を使わない。
+        #[cfg(target_os = "android")]
+        let _ = (contexts, context_id);
         let images = swapchain
             .enumerate_images()
             .map_err(|e| Error::BackendSpecific(format!("Session::enumerate_images {:?}", e)))?;
         let waited = false;
         let present = match mode {
             PresentMode::Import => LayerPresent::Import(ImportPresent::new(images.len())),
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
             PresentMode::EglImage => {
                 let gl = contexts.bindings(context_id).ok_or(Error::NoMatchingDevice)?;
                 LayerPresent::EglImage(graphics_egl::create_copy_layer(
@@ -521,7 +547,7 @@ impl PresentLayer {
                 xr_copy::destroy_backing(contexts, context_id, gpu.backing);
                 None
             },
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
             LayerPresent::EglImage(copy) => {
                 if let Some(gl) = contexts.bindings(context_id) {
                     graphics_egl::destroy_copy_layer(gl, copy);

@@ -190,8 +190,9 @@ webxr-api = { workspace = true, optional = true }
 [target.'cfg(not(target_env = "ohos"))'.dependencies]
 servo-default-resources = { workspace = true, optional = true }
 
-[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
-webxr = { workspace = true, optional = true }
+# Android は OpenXR（GLES）バックエンドを持つ。ローダーは実行時に読み込むためリンクはしない。
+[target.'cfg(target_os = "android")'.dependencies]
+webxr = { workspace = true, optional = true, features = ["openxr-api", "glwindow", "headless"] }
 
 [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
 arboard = { workspace = true, optional = true }
@@ -211,6 +212,7 @@ webxr = { workspace = true, optional = true, features = ["openxr-api"] }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 servo-media-ohos = { workspace = true }
+webxr = { workspace = true, optional = true }
 ohos-pasteboard = { workspace = true, optional = true }
 
 [dev-dependencies]
