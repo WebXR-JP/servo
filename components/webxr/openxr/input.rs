@@ -600,7 +600,16 @@ impl OpenXRInput {
     }
 
     pub(crate) fn input_source(&self) -> InputSource {
-        let hand_support = if self.hand_tracker.is_some() {
+        self.input_source_with_hand_support(self.hand_tracker.is_some())
+    }
+
+    /// ハンドトラッキングを実際に公開する場合に限って `hand_support` を付ける入力ソース。
+    ///
+    /// ハンドトラッカ自体が存在しても、コントローラ使用中の入力ソースに
+    /// `XRHand` を付けるとページ側が手首ジョイントを優先して grip へ
+    /// フォールバックしないため、呼び出し側が現在のトラッキング状態で絞る。
+    pub(crate) fn input_source_with_hand_support(&self, supports_hand: bool) -> InputSource {
+        let hand_support = if supports_hand && self.hand_tracker.is_some() {
             // openxr runtimes must always support all or none joints
             Some(Hand::<()>::default().map(&mut (), |_, _, _| Some(())))
         } else {

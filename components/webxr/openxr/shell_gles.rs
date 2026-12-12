@@ -82,6 +82,11 @@ const THUMBSTICK_SCROLL_SCALE: f32 = 40.0;
 const THUMBSTICK_DEADZONE: f32 = 0.15;
 /// 2D カーソル合成の半径（ピクセル）。
 const CURSOR_RADIUS_PX: i32 = 7;
+/// `hand_support` の公開状態を切り替えるまでの連続フレーム数。
+///
+/// VISIBLE 遷移や瞬断で `frame.hand` がちらつくときに
+/// `inputsourceschange` が往復しないよう、同じ観測が続いたときだけ切り替える。
+const HAND_SUPPORT_SWITCH_FRAMES: u8 = 5;
 
 /// 常駐 OpenXR シェルから embedder（winit 側）へ通知するイベント。
 #[derive(Clone, Debug)]
@@ -975,6 +980,16 @@ struct OpenXrShellHost {
     /// `InteractionProfileChanged` は常駐セッションの開始直後（2D モード中）に届くことが多いので、
     /// ここに覚えておき、後から始まる WebXR セッションの入力ソースにも付ける。
     input_profiles: Vec<String>,
+    /// 現在ページへ `hand_support` を公開しているか（左右別）。初期値は `false`。
+    ///
+    /// ハンドトラッカが存在するだけでは公開せず、実際にハンドのフレームが
+    /// 得られているときだけ `true` にする。コントローラ使用中は `false` のままとなり、
+    /// ページ側が grip へフォールバックできる。
+    left_hand_support: bool,
+    right_hand_support: bool,
+    /// 公開状態と異なる観測が連続したフレーム数（ヒステリシス用、左右別）。
+    left_hand_support_streak: u8,
+    right_hand_support_streak: u8,
     _action_set: ActionSet,
     viewer_space: Space,
     local_space: Space,
@@ -1202,6 +1217,10 @@ impl OpenXrShellHost {
             left_hand,
             right_hand,
             input_profiles: Vec::new(),
+            left_hand_support: false,
+            right_hand_support: false,
+            left_hand_support_streak: 0,
+            right_hand_support_streak: 0,
             _action_set: action_set,
             viewer_space,
             local_space,
@@ -1656,8 +1675,8 @@ impl OpenXrShellHost {
             primary_blend_mode: self.primary_blend_mode,
             supports_mutable_fov: self.supports_mutable_fov,
             initial_inputs: vec![
-                self.input_source_with_profiles(&self.right_hand),
-                self.input_source_with_profiles(&self.left_hand),
+                self.input_source_with_profiles(&self.right_hand, self.right_hand_support),
+                self.input_source_with_profiles(&self.left_hand, self.left_hand_support),
             ],
             visibility: self.current_visibility(),
             session: Arc::clone(&self.session),
@@ -1665,8 +1684,12 @@ impl OpenXrShellHost {
     }
 
     /// `profiles` を現在のインタラクションプロファイルで埋めた入力ソース。
-    fn input_source_with_profiles(&self, hand: &OpenXRInput) -> InputSource {
-        let mut source = hand.input_source();
+    fn input_source_with_profiles(
+        &self,
+        hand: &OpenXRInput,
+        supports_hand: bool,
+    ) -> InputSource {
+        let mut source = hand.input_source_with_hand_support(supports_hand);
         source.profiles.clone_from(&self.input_profiles);
         source
     }
@@ -1965,6 +1988,33 @@ impl OpenXrShellHost {
             &viewer_transform,
         );
 
+        // 実際にハンドのフレームが得られているときだけ `hand_support` を公開する。
+        // コントローラ使用中は `frame.hand` が常に `None` なので公開状態は
+        // `false` のままとなり、ページ側は grip へフォールバックできる。
+        // 更新後の入力ソースは `self.mode` を借りる前に計算する（borrowck 対策）。
+        let right_hand_changed = update_hand_support(
+            &mut self.right_hand_support,
+            &mut self.right_hand_support_streak,
+            right.frame.hand.is_some(),
+        );
+        let left_hand_changed = update_hand_support(
+            &mut self.left_hand_support,
+            &mut self.left_hand_support_streak,
+            left.frame.hand.is_some(),
+        );
+        let updated_right_source = right_hand_changed.then(|| {
+            self.input_source_with_profiles(&self.right_hand, self.right_hand_support)
+        });
+        let updated_left_source = left_hand_changed.then(|| {
+            self.input_source_with_profiles(&self.left_hand, self.left_hand_support)
+        });
+        if right_hand_changed || left_hand_changed {
+            info!(
+                "[xr-shell-gles] hand_support を更新: right={} left={}",
+                self.right_hand_support, self.left_hand_support
+            );
+        }
+
         let ShellMode::WebXr(ref mut webxr) = self.mode else {
             let _ = self.frame_stream.end(
                 frame_state.predicted_display_time,
@@ -1988,6 +2038,17 @@ impl OpenXrShellHost {
             drop(webxr);
             self.detach_webxr();
             return Err(FrameError::ExitRequested);
+        }
+
+        if let Some(source) = updated_right_source {
+            webxr
+                .pending_events
+                .push(HostWebXrEvent::UpdateInput(InputId(0), source));
+        }
+        if let Some(source) = updated_left_source {
+            webxr
+                .pending_events
+                .push(HostWebXrEvent::UpdateInput(InputId(1), source));
         }
 
         let mut acquired_textures = Vec::new();
@@ -2243,8 +2304,14 @@ impl OpenXrShellHost {
                                     "[xr-shell-gles] インタラクションプロファイル: {profile} -> {:?}",
                                     self.input_profiles
                                 );
-                                let new_left = self.input_source_with_profiles(&self.left_hand);
-                                let new_right = self.input_source_with_profiles(&self.right_hand);
+                                let new_left = self.input_source_with_profiles(
+                                    &self.left_hand,
+                                    self.left_hand_support,
+                                );
+                                let new_right = self.input_source_with_profiles(
+                                    &self.right_hand,
+                                    self.right_hand_support,
+                                );
                                 if let ShellMode::WebXr(ref mut webxr) = self.mode {
                                     webxr
                                         .pending_events
@@ -2305,6 +2372,25 @@ impl OpenXrShellHost {
         self.shared.alive.store(false, Ordering::Release);
         info!("[xr-shell-gles] 常駐 OpenXR セッションを終了した");
     }
+}
+
+/// `hand_support` の公開状態を、観測が連続したときだけ切り替える。
+///
+/// 観測が現在の公開状態と一致した場合は連続回数を戻す。
+/// 一致しない観測が [`HAND_SUPPORT_SWITCH_FRAMES`] フレーム続いた場合にだけ
+/// 公開状態を切り替え、`true`（切り替えた）を返す。
+fn update_hand_support(current: &mut bool, streak: &mut u8, observed: bool) -> bool {
+    if observed == *current {
+        *streak = 0;
+        return false;
+    }
+    *streak = streak.saturating_add(1);
+    if *streak < HAND_SUPPORT_SWITCH_FRAMES {
+        return false;
+    }
+    *current = observed;
+    *streak = 0;
+    true
 }
 
 /// 左 Y ボタン等の継続押下で終了閾値に達したか更新・判定する。
