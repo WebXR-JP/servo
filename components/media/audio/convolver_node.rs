@@ -290,3 +290,76 @@ impl AudioNodeEngine for ConvolverNode {
         ConvolverNode: handle_convolver_message
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::Tick;
+
+    const INFO: BlockInfo = BlockInfo {
+        sample_rate: 44100.0,
+        frame: Tick(0),
+        time: 0.0,
+    };
+
+    /// 全チャンネルが、1 ブロック遅れて入力をそのまま返すインパルス応答のノードを作る。
+    fn delaying_node(response_channels: usize) -> ConvolverNode {
+        let mut response = vec![0.; FRAMES_PER_BLOCK_USIZE * 2];
+        response[FRAMES_PER_BLOCK_USIZE] = 1.;
+        ConvolverNode::new(
+            ConvolverNodeOptions {
+                buffer: Some(AudioBuffer::from_buffers(
+                    vec![response; response_channels],
+                    INFO.sample_rate,
+                )),
+                normalize: false,
+            },
+            ChannelInfo::default(),
+        )
+    }
+
+    fn silent_input(channels: u8) -> Chunk {
+        let mut block = Block::default();
+        block.mix(channels, ChannelInterpretation::Speakers);
+        assert!(block.is_silence());
+        Chunk::new(block)
+    }
+
+    #[test]
+    fn 無音の入力で落ちず無音を出す() {
+        // 未接続や再生終了後の入力は空バッファの Block で届く。
+        for response_channels in [1, 2, 4] {
+            for input_channels in [1, 2] {
+                let mut node = delaying_node(response_channels);
+                let mut output = node.process(silent_input(input_channels), &INFO);
+                assert!(
+                    output.blocks[0]
+                        .data_mut()
+                        .iter()
+                        .all(|sample| sample.abs() < 1e-6),
+                    "response={response_channels} input={input_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 入力が無音になっても残響を出し切る() {
+        for response_channels in [1, 2, 4] {
+            for input_channels in [1, 2] {
+                let mut node = delaying_node(response_channels);
+                let mut impulse = Block::for_channels_explicit(input_channels);
+                for channel in 0..input_channels {
+                    impulse.data_chan_mut(channel)[0] = 1.;
+                }
+                node.process(Chunk::new(impulse), &INFO);
+
+                let mut output = node.process(silent_input(input_channels), &INFO);
+                assert!(
+                    output.blocks[0].data_mut()[0] > 0.9,
+                    "response={response_channels} input={input_channels}"
+                );
+            }
+        }
+    }
+}

@@ -189,12 +189,13 @@ impl Block {
         &mut self.buffer[start..start + FRAMES_PER_BLOCK_USIZE]
     }
 
+    /// The samples of one channel. A silent block, whose buffer is empty, yields zeros.
     #[inline]
     pub fn data_chan(&self, chan: u8) -> &[f32] {
-        debug_assert!(
-            !self.is_silence(),
-            "data_chan doesn't work with silent buffers"
-        );
+        static SILENCE: [f32; FRAMES_PER_BLOCK_USIZE] = [0.; FRAMES_PER_BLOCK_USIZE];
+        if self.is_silence() {
+            return &SILENCE;
+        }
         let offset = if self.repeat {
             0
         } else {
