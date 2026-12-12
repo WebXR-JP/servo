@@ -193,6 +193,10 @@ servo-default-resources = { workspace = true, optional = true }
 # Android は OpenXR（GLES）バックエンドを持つ。ローダーは実行時に読み込むためリンクはしない。
 [target.'cfg(target_os = "android")'.dependencies]
 webxr = { workspace = true, optional = true, features = ["openxr-api", "glwindow", "headless"] }
+# Android の音声 / WebRTC は GStreamer の静的リンク（libgstreamer_android.so）で動かす。
+# ビルド側が pkg-config を GStreamer Android のものへ差し替える（tools/build-xrift-client-android.sh）。
+gstreamer = { workspace = true, optional = true }
+servo-media-gstreamer = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
 arboard = { workspace = true, optional = true }
