@@ -46,7 +46,7 @@ use servo_canvas_traits::webgl::{
     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
     YAxisTreatment,
 };
-use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
+use surfman::chains::{PreserveBuffer, SwapChainAPI, SwapChains, SwapChainsAPI};
 use surfman::{
     self, Context, ContextAttributeFlags, ContextAttributes, Device, GLVersion, SurfaceAccess,
     SurfaceInfo, SurfaceType,
@@ -761,9 +761,20 @@ impl WebGLThread {
                 .requested_flags
                 .contains(ContextAttributeFlags::ALPHA);
             let clear_color = [0.0, 0.0, 0.0, !alpha as i32 as f32];
-            swap_chain
-                .resize(&data.device, &mut data.ctx, size.to_i32())
-                .map_err(|err| format!("Failed to resize swap chain: {:?}", err))?;
+            // surfman の `resize` は返却済みの surface を全て破棄する。表示中の絵まで
+            // 失うと、次の swap までに WebRender が合成したフレームで canvas が
+            // 欠けて黒くなる。直前の絵を退避し、次の swap まで提示できるようにする。
+            //
+            // 退避中に WebRender が `lock` すると絵が無いままになるので、`lock` 側が
+            // surface を取り出す間も握る busy map のロックで、戻すまで待たせる。
+            let busy_guard = self.busy_webgl_context_map.write();
+            let last_front_buffer = swap_chain.take_surface();
+            let resize_result = swap_chain.resize(&data.device, &mut data.ctx, size.to_i32());
+            if let Some(surface) = last_front_buffer {
+                swap_chain.recycle_surface(surface);
+            }
+            drop(busy_guard);
+            resize_result.map_err(|err| format!("Failed to resize swap chain: {:?}", err))?;
             swap_chain
                 .clear_surface(&data.device, &mut data.ctx, &data.gl, clear_color)
                 .map_err(|err| format!("Failed to clear resized swap chain: {:?}", err))?;

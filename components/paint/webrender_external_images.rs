@@ -42,12 +42,16 @@ impl WebGLExternalImages {
     fn lock_swap_chain(&mut self, id: WebGLContextId) -> Option<(u32, Size2D<i32>)> {
         debug!("... locking chain {:?}", id);
 
-        {
+        // surface の取り出しまでロックを握る。リサイズは表示中の surface を一時的に
+        // swap chain から外すので、その途中に割り込まないようにする。
+        let front_buffer = {
             let mut busy_webgl_context_map = self.busy_webgl_context_map.write();
             *busy_webgl_context_map.entry(id).or_default() += 1;
-        }
+            self.swap_chains
+                .get(id)
+                .and_then(|swap_chain| swap_chain.take_surface())
+        }?;
 
-        let front_buffer = self.swap_chains.get(id)?.take_surface()?;
         let (surface_texture, gl_texture, size) =
             self.rendering_context.create_texture(front_buffer)?;
         self.locked_front_buffers.insert(id, surface_texture);

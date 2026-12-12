@@ -2430,6 +2430,16 @@ impl CanvasContext for WebGLRenderingContext {
         self.reflector_
             .update_memory_size(self, size.cast::<usize>().area() * 4);
 
+        // リサイズで描画バッファは消去される。backend は次の swap まで直前の絵を
+        // 提示し続けるので、ページが何も描かなくても消去後の内容に切り替わるようにする。
+        if self
+            .global()
+            .downcast::<Window>()
+            .is_none_or(|window| !window.in_immersive_xr_session())
+        {
+            self.canvas.mark_as_dirty();
+        }
+
         // ClearColor needs to be restored because after a resize the GLContext is recreated
         // and the framebuffer is cleared using the default black transparent color.
         let color = self.current_clear_color.get();
