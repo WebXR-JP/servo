@@ -48,14 +48,24 @@ mod xr_copy;
 mod graphics_d3d11;
 #[cfg(target_os = "windows")]
 use graphics_d3d11::Backend;
+#[cfg(target_os = "android")]
+mod graphics_gles;
+#[cfg(target_os = "android")]
+use graphics_gles::Backend;
+// Android でも EGL 関数ローダと設定取得（`egl` / `query_config`）だけは GLES 経路で再利用する。
 #[cfg(not(target_os = "windows"))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod graphics_egl;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 use graphics_egl::Backend;
-#[cfg(not(target_os = "windows"))]
+// 常駐シェルと Vulkan 経路は Linux 専用である。
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 pub mod shell;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 mod shell_vulkan;
+// Android の常駐シェルは GLES 専用（shell_gles）で、公開 API は Linux 版と揃える。
+#[cfg(target_os = "android")]
+pub mod shell_gles;
 mod xdev;
 
 /// STAGE を測れないランタイムで使う、LOCAL の原点から床までの高さ（m）。
@@ -285,7 +295,7 @@ fn create_instance(
     )
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 pub(super) fn create_vulkan_instance(
     needs_hands: bool,
     app_info: &AppInfo,
@@ -301,6 +311,27 @@ fn create_instance_inner(
     app_info: &AppInfo,
 ) -> Result<CreatedInstance, String> {
     let entry = unsafe { Entry::load().map_err(|e| format!("Entry::load {:?}", e))? };
+    // Android のローダーはインスタンス生成より前に Activity 付きで初期化する必要がある。
+    // `create_instance_inner` はセッション可否確認でも呼ばれるため、初期化はプロセスで1回に限る。
+    #[cfg(target_os = "android")]
+    {
+        static LOADER_INIT: std::sync::Once = std::sync::Once::new();
+        static LOADER_INIT_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        LOADER_INIT.call_once(|| {
+            if let Err(e) = entry.initialize_android_loader() {
+                let message = format!("{e:?}");
+                warn!("OpenXR Android loader の初期化に失敗: {message}");
+                *LOADER_INIT_ERROR.lock().unwrap() = Some(message);
+            } else {
+                info!("OpenXR Android loader を初期化した");
+            }
+        });
+        if let Some(e) = LOADER_INIT_ERROR.lock().unwrap().as_ref() {
+            return Err(format!(
+                "OpenXR loader 初期化 (xrInitializeLoaderKHR) 失敗: {e}"
+            ));
+        }
+    }
     let supported = entry
         .enumerate_extensions()
         .map_err(|e| format!("Entry::enumerate_extensions {:?}", e))?;
@@ -321,6 +352,19 @@ fn create_instance_inner(
     };
 
     let mut exts = ExtensionSet::default();
+    // Android では GLES 拡張と Android 向けインスタンス生成の両方が必須である。
+    #[cfg(target_os = "android")]
+    if !supported.khr_opengl_es_enable {
+        return Err(String::from(
+            "OpenXR ランタイムが XR_KHR_opengl_es_enable に対応していない",
+        ));
+    }
+    #[cfg(target_os = "android")]
+    if !supported.khr_android_create_instance {
+        return Err(String::from(
+            "OpenXR ランタイムが XR_KHR_android_create_instance に対応していない",
+        ));
+    }
     if use_vulkan {
         if !supported.khr_vulkan_enable2 {
             return Err(String::from("OpenXR ランタイムが XR_KHR_vulkan_enable2 に対応していない"));
@@ -442,20 +486,30 @@ impl DiscoveryAPI<SurfmanGL> for OpenXrDiscovery {
         // We'll make a "default" instance here to check the blend modes,
         // then a proper one in request_session with hands/secondary support if needed.
         let needs_passthrough = mode == SessionMode::ImmersiveAR;
-        if let Ok(instance) = create_instance(false, false, needs_passthrough, &self.app_info) {
-            if let Ok(blend_modes) = instance.instance.enumerate_environment_blend_modes(
-                instance.system,
-                ViewConfigurationType::PRIMARY_STEREO,
-            ) {
-                if mode == SessionMode::ImmersiveAR {
-                    supports = blend_modes.contains(&EnvironmentBlendMode::ADDITIVE) ||
-                        blend_modes.contains(&EnvironmentBlendMode::ALPHA_BLEND) ||
-                        instance.supports_passthrough;
-                } else if mode == SessionMode::ImmersiveVR {
-                    // Immersive VR sessions are not precluded by non-opaque blending
-                    supports = blend_modes.len() > 0;
+        match create_instance(false, false, needs_passthrough, &self.app_info) {
+            Ok(instance) => {
+                match instance.instance.enumerate_environment_blend_modes(
+                    instance.system,
+                    ViewConfigurationType::PRIMARY_STEREO,
+                ) {
+                    Ok(blend_modes) => {
+                        if mode == SessionMode::ImmersiveAR {
+                            supports = blend_modes.contains(&EnvironmentBlendMode::ADDITIVE) ||
+                                blend_modes.contains(&EnvironmentBlendMode::ALPHA_BLEND) ||
+                                instance.supports_passthrough;
+                        } else if mode == SessionMode::ImmersiveVR {
+                            // Immersive VR sessions are not precluded by non-opaque blending
+                            supports = blend_modes.len() > 0;
+                        }
+                    },
+                    Err(e) => {
+                        warn!("OpenXR の環境ブレンドモードを列挙できない: {e:?}");
+                    },
                 }
-            }
+            },
+            Err(e) => {
+                warn!("OpenXR インスタンスを作れないためセッションを未対応とする: {e}");
+            },
         }
         supports
     }

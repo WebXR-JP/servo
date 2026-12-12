@@ -118,6 +118,13 @@ pub(super) fn egl() -> Result<&'static EglFns, Error> {
 
 unsafe fn load_egl() -> Result<EglFns, String> {
     unsafe {
+        // Android の libEGL は `libEGL.so` であり `.so.1` は存在しないため先に試す。
+        #[cfg(target_os = "android")]
+        let library = libloading::Library::new("libEGL.so").or_else(|first| {
+            libloading::Library::new("libEGL.so.1")
+                .map_err(|second| format!("libEGL.so を読み込めない: {first} / {second}"))
+        })?;
+        #[cfg(not(target_os = "android"))]
         let library = libloading::Library::new("libEGL.so.1")
             .map_err(|e| format!("libEGL.so.1 を読み込めない: {e}"))?;
         // 関数ポインタをプロセス終了まで使うので、ライブラリは解放しない。
@@ -366,6 +373,8 @@ fn cvt(result: sys::Result) -> openxr::Result<sys::Result> {
     }
 }
 
+// Android では `Backend` が GLES のため、この実装は使わない。
+#[cfg(not(target_os = "android"))]
 impl Graphics for Egl {
     type Requirements = ();
     type SessionCreateInfo = EglSessionCreateInfo;
@@ -447,6 +456,8 @@ impl Graphics for Egl {
     }
 }
 
+// Android では `Backend` が GLES のため、この実装は使わない。
+#[cfg(not(target_os = "android"))]
 impl GraphicsProviderMethods<Egl> for GraphicsProvider {
     fn enable_graphics_extensions(exts: &mut ExtensionSet, supported: &ExtensionSet) {
         exts.mndx_egl_enable = true;

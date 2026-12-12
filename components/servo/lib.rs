@@ -129,14 +129,18 @@ pub use crate::webview_delegate::{
 
 #[cfg(feature = "webxr")]
 pub mod webxr {
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    #[cfg(not(target_env = "ohos"))]
     pub use webxr::glwindow::{GlWindow, GlWindowDiscovery, GlWindowMode, GlWindowRenderTarget};
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    #[cfg(not(target_env = "ohos"))]
     pub use webxr::headless::HeadlessMockDiscovery;
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
     pub use webxr::openxr::{AppInfo as OpenXrAppInfo, OpenXrDiscovery};
     #[cfg(target_os = "linux")]
     pub use webxr::openxr::shell::{OpenXrShellDiscovery, OpenXrShellEvent, OpenXrShellHandle};
+    #[cfg(target_os = "android")]
+    pub use webxr::openxr::shell_gles::{
+        OpenXrShellDiscovery, OpenXrShellEvent, OpenXrShellHandle,
+    };
     #[cfg(feature = "webgpu")]
     pub use webgpu::set_xr_vulkan_device_uuid;
     pub use webxr::{Discovery, MainThreadRegistry, WebXrRegistry};
