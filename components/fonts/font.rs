@@ -773,6 +773,8 @@ impl Deref for FontRef {
 pub struct FallbackKey {
     script: Script,
     unicode_block: Option<UnicodeBlock>,
+    presentation_preference: EmojiPresentationPreference,
+    emoji_fallback_allowed: bool,
     language: Language,
 }
 
@@ -781,6 +783,8 @@ impl FallbackKey {
         Self {
             script: Script::from(options.character),
             unicode_block: options.character.block(),
+            presentation_preference: options.presentation_preference,
+            emoji_fallback_allowed: options.emoji_fallback_allowed,
             language: options.language,
         }
     }
@@ -850,10 +854,34 @@ impl FontGroup {
             Some(font)
         };
 
-        let font_has_glyph_and_presentation = |font: &FontRef| {
+        let strict_font_has_glyph_and_presentation = |font: &FontRef| {
             // Do not select this font if it goes against our emoji preference.
+            // This is used for the CSS font-family list and the platform
+            // (CoreText/DirectWrite) fallback API, where a color emoji font
+            // must never be picked for a text-preferred character.
             match options.presentation_preference {
                 EmojiPresentationPreference::Text if font.has_color_bitmap_or_colr_table() => {
+                    return false;
+                },
+                EmojiPresentationPreference::Emoji if !font.has_color_bitmap_or_colr_table() => {
+                    return false;
+                },
+                _ => {},
+            }
+            font.has_glyph_for(options.character)
+        };
+
+        // A text-preferred emoji that no text font covers (for example
+        // U+1F590 🖐) may still use the color font as a last resort, unless an
+        // explicit text presentation selector asked for text. This is only
+        // used for the platform fallback family list, where Android appends
+        // the emoji family at the very end.
+        let system_fallback_font_has_glyph_and_presentation = |font: &FontRef| {
+            match options.presentation_preference {
+                EmojiPresentationPreference::Text
+                    if font.has_color_bitmap_or_colr_table() &&
+                        !options.emoji_fallback_allowed =>
+                {
                     return false;
                 },
                 EmojiPresentationPreference::Emoji if !font.has_color_bitmap_or_colr_table() => {
@@ -870,24 +898,33 @@ impl FontGroup {
         if let Some(font) = self.find(
             font_context,
             &char_in_template,
-            &font_has_glyph_and_presentation,
+            &strict_font_has_glyph_and_presentation,
         ) {
             return font_or_synthesized_small_caps(font);
         }
 
         let fallback_key = FallbackKey::new(&options);
         if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
-            char_in_template(fallback.template.clone()) &&
-            font_has_glyph_and_presentation(fallback)
+            char_in_template(fallback.template.clone())
         {
-            return font_or_synthesized_small_caps(fallback.clone());
+            // The fallback cache key is deliberately coarse (script/block/
+            // presentation/language). A color fallback that was selected for a
+            // previous text-preferred character in the same block must not be
+            // reused for another one, because that character might be covered
+            // by a text font. In that case search the system list again.
+            let ambiguous = options.presentation_preference == EmojiPresentationPreference::Text &&
+                options.emoji_fallback_allowed &&
+                fallback.has_color_bitmap_or_colr_table();
+            if !ambiguous && strict_font_has_glyph_and_presentation(fallback) {
+                return font_or_synthesized_small_caps(fallback.clone());
+            }
         }
 
         if let Some(font) = self.find_fallback_using_system_font_list(
             font_context,
             options.clone(),
             &char_in_template,
-            &font_has_glyph_and_presentation,
+            &system_fallback_font_has_glyph_and_presentation,
         ) {
             let fallback = font_or_synthesized_small_caps(font);
             if let Some(fallback) = fallback.clone() {
@@ -900,7 +937,7 @@ impl FontGroup {
         if let Some(fallback) = first_font
             .as_ref()
             .and_then(|font| font.find_fallback_using_system_font_api(&options)) &&
-            font_has_glyph_and_presentation(&fallback)
+            strict_font_has_glyph_and_presentation(&fallback)
         {
             return Some(fallback);
         }

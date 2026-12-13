@@ -4494,6 +4494,23 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         let src_fb = self.base.get_read_framebuffer_slot().get();
         let dst_fb = self.base.get_draw_framebuffer_slot().get();
 
+        // MSAA の default framebuffer へ blit することはできない（読む側は
+        // マルチサンプルから解決できる）。default FB を src にする blit は許可する。
+        if dst_fb.is_none() && attributes.antialias {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        // multisample な read framebuffer からの blit は、src と dst の矩形を
+        // 同じ大きさにする必要がある（拡大縮小は INVALID_OPERATION）。
+        if src_fb.is_none() && attributes.antialias {
+            let src_w = src_x1.checked_sub(src_x0);
+            let dst_w = dst_x1.checked_sub(dst_x0);
+            let src_h = src_y1.checked_sub(src_y0);
+            let dst_h = dst_y1.checked_sub(dst_y0);
+            if src_w != dst_w || src_h != dst_h {
+                return self.base.webgl_error(InvalidOperation);
+            }
+        }
+
         if src_fb
             .as_ref()
             .is_some_and(|fb| fb.check_status() != constants::FRAMEBUFFER_COMPLETE)
@@ -4511,10 +4528,8 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         }
 
         let get_default_formats = || -> WebGLResult<(Option<u32>, Option<u32>, Option<u32>)> {
-            // All attempts to blit to an antialiased back buffer should fail.
-            if attributes.antialias {
-                return Err(InvalidOperation);
-            };
+            // dst が antialiased な default framebuffer の場合は呼び出し前に
+            // InvalidOperation にしている。ここでは src に使える形式を返す。
             let color = if attributes.alpha {
                 Some(constants::RGBA8)
             } else {

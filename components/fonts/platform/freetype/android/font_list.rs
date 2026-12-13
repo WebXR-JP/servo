@@ -15,8 +15,8 @@ use style::values::computed::{
 
 use super::xml::{Attribute, Node};
 use crate::{
-    FallbackFontSelectionOptions, FontIdentifier, FontTemplate, FontTemplateDescriptor,
-    LocalFontIdentifier, LowercaseFontFamilyName,
+    EmojiPresentationPreference, FallbackFontSelectionOptions, FontIdentifier, FontTemplate,
+    FontTemplateDescriptor, LocalFontIdentifier, LowercaseFontFamilyName,
 };
 
 static FONT_LIST: LazyLock<FontList> = LazyLock::new(FontList::new);
@@ -232,10 +232,16 @@ impl FontList {
         }
     }
 
-    fn find_family(&self, name: &str) -> Option<&FontFamily> {
+    /// Returns every family with the given name in declaration order.
+    ///
+    /// Android's `fonts.xml` often declares several families with the same
+    /// name (for example two separate `lang="und-Zsye"` emoji fonts, or two
+    /// `lang="ja"` fallbacks) and they are meant to be tried in order. Using
+    /// `find` here would make everything after the first family unreachable.
+    fn find_families<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FontFamily> + 'a {
         self.families
             .iter()
-            .find(|family| family.name.eq_ignore_ascii_case(name))
+            .filter(move |family| family.name.eq_ignore_ascii_case(name))
     }
 
     fn find_alias(&self, name: &str) -> Option<&FontAlias> {
@@ -254,6 +260,15 @@ impl FontList {
     //     <font weight="400" style="normal">Roboto-Regular.ttf</font>
     // </family>
     fn parse_family(familyset: &[Node], attrs: &[Attribute], out: &mut Vec<FontFamily>) {
+        // `ignore="true"` の family（例: NotoColorEmojiLegacy）は使わない。
+        // 同じ名前の family が複数あるとき最初のものだけが引かれるため、
+        // 先に無視しておかないと古いフォントを選んでしまう。
+        if Self::find_attrib("ignore", attrs)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            return;
+        }
+
         // Fallback to old Android API v17 xml format if required
         let using_api_17 = familyset.iter().any(|node| match node {
             Node::Element { name, .. } => name.local_name == "nameset",
@@ -264,11 +279,36 @@ impl FontList {
             return;
         }
 
-        // Parse family name
+        // Parse family name. Families without a name (e.g. Android's
+        // language-tagged fallbacks such as `<family lang="ja">`) are keyed by
+        // their `lang` attribute so that `fallback_font_families` can request
+        // them by name. Without this, CJK-only fallbacks in `/system/etc/fonts.xml`
+        // are dropped and Japanese text renders as tofu.
         let name = if let Some(name) = Self::find_attrib("name", attrs) {
             name
+        } else if let Some(lang) = Self::find_attrib("lang", attrs) {
+            // `zh-Hant,zh-Bopo` のような複数タグは先頭だけを使う。
+            format!("lang:{}", lang.split(',').next().unwrap_or("").trim())
         } else {
-            return;
+            // 名前も lang も持たない family がある。Android の
+            // `NotoSansSymbols-Regular-Subsetted.ttf` は記号のフォールバックで、
+            // `<family lang="und-Zsym">` の Subsetted2 と合わせて ⚠ や ✈ などを
+            // モノクロで描く（Chrome もこれを使う）。記号フォントだけを
+            // `lang:und-Zsym` として取り込み、Roboto の既定 family などは
+            // 従来どおり捨てる。
+            let has_symbols = familyset.iter().any(|node| match node {
+                Node::Element {
+                    name,
+                    children,
+                    ..
+                } if name.local_name == "font" => Self::text_content(children)
+                    .is_some_and(|filename| filename.contains("NotoSansSymbols")),
+                _ => false,
+            });
+            if !has_symbols {
+                return;
+            }
+            "lang:und-Zsym".to_string()
         };
 
         let mut fonts = Vec::new();
@@ -460,15 +500,19 @@ where
         ));
     };
 
-    if let Some(family) = FONT_LIST.find_family(family_name) {
+    let mut found_family = false;
+    for family in FONT_LIST.find_families(family_name) {
+        found_family = true;
         for font in &family.fonts {
             produce_font(font);
         }
+    }
+    if found_family {
         return;
     }
 
     if let Some(alias) = FONT_LIST.find_alias(family_name) {
-        if let Some(family) = FONT_LIST.find_family(&alias.to) {
+        for family in FONT_LIST.find_families(&alias.to) {
             for font in &family.fonts {
                 match (alias.weight, font.weight) {
                     (None, _) => produce_font(font),
@@ -483,6 +527,13 @@ where
 // Based on gfxAndroidPlatform::GetCommonFallbackFonts() in Gecko
 pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'static str> {
     let mut families = vec![];
+
+    // 絵文字の既定表示が要求されたら先に絵文字フォントを試す。Android の
+    // `/system/etc/fonts.xml` では `<family lang="und-Zsye">` が名前を持たず、
+    // `parse_family` が `lang:` 接頭辞の名前を付ける。
+    if options.presentation_preference == EmojiPresentationPreference::Emoji {
+        families.push("lang:und-Zsye");
+    }
 
     if let Some(block) = options.character.block() {
         match block {
@@ -563,6 +614,10 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
 
             _ => {
                 if is_cjk(options.character) {
+                    // Android の `/system/etc/fonts.xml` では CJK のフォールバックが
+                    // `<family lang="ja">` のように名前を持たない。`parse_family` が
+                    // `lang:` 接頭辞の名前を付けるので、まずそれを要求する。
+                    families.push("lang:ja");
                     families.push("MotoyaLMaru");
                     families.push("Noto Sans CJK JP");
                     families.push("Droid Sans Japanese");
@@ -571,7 +626,20 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
         }
     }
 
+    // 記号のフォールバック。⚠ や ✈ など、絵文字にもなるが既定はテキストの
+    // 文字は、このフォントでモノクロ表示する（Chrome と同じ）。
+    families.push("lang:und-Zsym");
     families.push("Droid Sans Fallback");
+
+    // テキスト既定の絵文字（U+1F590 🖐 など、Emoji=Yes だが
+    // Emoji_Presentation ではない文字）は、どのテキストフォントにもグリフが
+    // 無い場合に限り色付き絵文字で表示する。U+FE0E が付いている場合は
+    // `emoji_fallback_allowed` が false になり、ここには到達しない。
+    if options.presentation_preference != EmojiPresentationPreference::Emoji &&
+        options.emoji_fallback_allowed
+    {
+        families.push("lang:und-Zsye");
+    }
     families
 }
 

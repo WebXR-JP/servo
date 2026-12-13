@@ -11,13 +11,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::{slice, thread};
 
-use bitflags::bitflags;
 use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
 use euclid::default::Size2D;
 use glow::{
-    self as gl, ActiveTransformFeedback, Context as Gl, HasContext, NativeTransformFeedback,
-    NativeUniformLocation, NativeVertexArray, PixelUnpackData, ShaderPrecisionFormat,
-    bytes_per_type, components_per_format,
+    self as gl, ActiveTransformFeedback, Context as Gl, HasContext, NativeFramebuffer,
+    NativeRenderbuffer, NativeTransformFeedback, NativeUniformLocation, NativeVertexArray,
+    PixelUnpackData, ShaderPrecisionFormat, bytes_per_type, components_per_format,
 };
 use half::f16;
 use itertools::Itertools;
@@ -87,6 +86,29 @@ pub(crate) struct GLContextData {
     consecutive_swap_failures: u32,
 }
 
+/// WebGL の framebuffer 結合が指す native framebuffer。`Default` は surfman surface の
+/// framebuffer ではなく、MSAA 有効時は内部 MSAA framebuffer を意味する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FramebufferBinding {
+    Default,
+    Explicit(NativeFramebuffer),
+}
+
+/// WebGL2 の default framebuffer 用内部 MSAA framebuffer。
+///
+/// surfman の `ContextAttributes` に samples が無いため、surface と同じ色形式の
+/// multisample renderbuffer を保持する framebuffer を別に用意し、present と readback の
+/// ときだけ surface へ resolve する。depth/stencil も同じ samples で保持するが、
+/// resolve は色のみで、depth/stencil は移さない。
+#[derive(Debug)]
+struct MsaaFramebuffer {
+    framebuffer: NativeFramebuffer,
+    color: NativeRenderbuffer,
+    depth_stencil: NativeRenderbuffer,
+    size: Size2D<i32>,
+    samples: u32,
+}
+
 #[derive(Debug)]
 pub struct GLState {
     webgl_version: WebGLVersion,
@@ -109,25 +131,36 @@ pub struct GLState {
     depth_write_mask: bool,
     depth_test_enabled: bool,
     depth_clear_value: f64,
-    // True when the default framebuffer is bound to DRAW_FRAMEBUFFER
-    drawing_to_default_framebuffer: bool,
+    // READ_FRAMEBUFFER と DRAW_FRAMEBUFFER の論理的な結合先。swap/resize で surfman が
+    // surface を作り直してもこの記録から元の結合を復元できるため、`Default` のときも
+    // 実際の surface framebuffer 名ではなく論理種別で記録する。
+    read_binding: FramebufferBinding,
+    draw_binding: FramebufferBinding,
+    // WebGL2 で `antialias` が要求され、デバイスが multisample を支持するときだけ作る。
+    // surface より前に描画先になるため、present/readback のときに resolve が必要である。
+    msaa: Option<MsaaFramebuffer>,
+    // 元の `antialias` 要求と multisample 支持の両方がある場合に `true`。MSAA の生成に
+    // 失敗したときや画素数の上限を超えたときも `true` のまま格納し、resize で再計算できる。
+    msaa_requested: bool,
+    // `GLLimits::max_samples` の記録。resize 時の samples 再計算に使う。
+    max_samples: u32,
     default_vao: Option<NativeVertexArray>,
 }
 
 impl GLState {
     // Are we faking having no alpha / depth / stencil?
     fn fake_no_alpha(&self) -> bool {
-        self.drawing_to_default_framebuffer &
+        matches!(self.draw_binding, FramebufferBinding::Default) &&
             !self.requested_flags.contains(ContextAttributeFlags::ALPHA)
     }
 
     fn fake_no_depth(&self) -> bool {
-        self.drawing_to_default_framebuffer &
+        matches!(self.draw_binding, FramebufferBinding::Default) &&
             !self.requested_flags.contains(ContextAttributeFlags::DEPTH)
     }
 
     fn fake_no_stencil(&self) -> bool {
-        self.drawing_to_default_framebuffer &
+        matches!(self.draw_binding, FramebufferBinding::Default) &&
             !self
                 .requested_flags
                 .contains(ContextAttributeFlags::STENCIL)
@@ -221,7 +254,11 @@ impl Default for GLState {
             depth_test_enabled: false,
             depth_clear_value: 1.,
             default_vao: None,
-            drawing_to_default_framebuffer: true,
+            read_binding: FramebufferBinding::Default,
+            draw_binding: FramebufferBinding::Default,
+            msaa: None,
+            msaa_requested: false,
+            max_samples: 0,
         }
     }
 }
@@ -686,6 +723,31 @@ impl WebGLThread {
             debug_assert_eq!(gl.get_error(), gl::NO_ERROR);
         }
 
+        // WebGL2 で `antialias` が要求され、multisample が支持される場合だけ内部 MSAA
+        // framebuffer を作る。desktop GL の WebGL1 は GL 2.1 で
+        // `renderbufferStorageMultisample` と `blitFramebuffer` が core でないため対象外である。
+        let msaa_supported = webgl_version == WebGLVersion::WebGL2 && limits.max_samples >= 2;
+        let msaa_requested = attributes.antialias && msaa_supported;
+        let msaa_samples = if msaa_requested {
+            msaa_samples_for_size(size.to_i32(), limits.max_samples)
+        } else {
+            0
+        };
+        let msaa = create_msaa_framebuffer(&gl, size.to_i32(), msaa_samples);
+        debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
+        if let Some(msaa) = &msaa {
+            clear_msaa_framebuffer(&gl, msaa, has_alpha);
+            debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
+            // 以後は内部 MSAA framebuffer が default framebuffer になる。
+            unsafe { gl.bind_framebuffer(gl::FRAMEBUFFER, Some(msaa.framebuffer)) };
+            debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
+        } else {
+            // 生成に失敗した場合は結合が消えた可能性があるため、surface を戻す。
+            unsafe { gl.bind_framebuffer(gl::FRAMEBUFFER, framebuffer) };
+        }
+        let mut attributes = attributes;
+        attributes.antialias = msaa.is_some();
+
         let default_vao = if let Some(vao) = WebGLImpl::create_vertex_array(&gl) {
             unsafe { gl.bind_vertex_array(Some(vao.glow())) }
             Some(vao.glow())
@@ -699,6 +761,9 @@ impl WebGLThread {
             webgl_version,
             requested_flags,
             default_vao,
+            msaa,
+            msaa_requested,
+            max_samples: limits.max_samples,
             ..Default::default()
         };
         debug!("Created state {:?}", state);
@@ -749,10 +814,9 @@ impl WebGLThread {
         drain_pending_gl_errors(&data.gl, context_id, "resize_webgl_context");
         debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
-        // Check to see if any of the current framebuffer bindings are the surface we're about to
-        // throw out. If so, we'll have to reset them after destroying the surface.
-        let framebuffer_rebinding_info =
-            FramebufferRebindingInfo::detect(&data.device, &data.ctx, &data.gl);
+        // 結合の復元は記録済みの論理結合から行う。viewport だけは GL 側の値でしか
+        // 表せないため、先に現在の値を保存する。
+        let viewport = save_viewport(&data.gl);
 
         // Resize the swap chains
         if let Some(swap_chain) = self.webrender_swap_chains.get(context_id) {
@@ -782,8 +846,32 @@ impl WebGLThread {
             error!("Failed to find swap chain");
         }
 
+        // 新しいサイズで内部 MSAA framebuffer を作り直す。作れない場合（画素数の上限を
+        // 超えた場合を含む）は MSAA を捨て、`antialias` の告知も `false` に戻す。
+        if let Some(old_msaa) = data.state.msaa.take() {
+            delete_msaa_framebuffer(&data.gl, &old_msaa);
+        }
+        let new_msaa = if data.state.msaa_requested {
+            let samples = msaa_samples_for_size(size.to_i32(), data.state.max_samples);
+            create_msaa_framebuffer(&data.gl, size.to_i32(), samples)
+        } else {
+            None
+        };
+        debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+        if let Some(new_msaa) = &new_msaa {
+            let has_alpha = data
+                .state
+                .requested_flags
+                .contains(ContextAttributeFlags::ALPHA);
+            clear_msaa_framebuffer(&data.gl, new_msaa, has_alpha);
+            debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+        }
+        data.attributes.antialias = new_msaa.is_some();
+        data.state.msaa = new_msaa;
+
         // Reset framebuffer bindings as appropriate.
-        framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
+        restore_framebuffer_bindings(&data.gl, &data.device, &data.ctx, &data.state);
+        restore_viewport(&data.gl, viewport);
         debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
         let has_alpha = data
@@ -861,6 +949,16 @@ impl WebGLThread {
             return;
         };
 
+        // Destroy the internal MSAA framebuffer while the context is current,
+        // before the context itself is destroyed.
+        if data.state.msaa.is_some() {
+            let _ = data.device.make_context_current(&data.ctx);
+            if let Some(msaa) = data.state.msaa.take() {
+                delete_msaa_framebuffer(&data.gl, &msaa);
+            }
+            debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+        }
+
         // Destroy the swap chains
         self.webrender_swap_chains
             .destroy(context_id, &data.device, &mut data.ctx)
@@ -895,10 +993,9 @@ impl WebGLThread {
             // 残留 GL エラーは直前の drain で破棄済み。debug では念のため検査する。
             debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
-            // Check to see if any of the current framebuffer bindings are the surface we're about
-            // to swap out. If so, we'll have to reset them after destroying the surface.
-            let framebuffer_rebinding_info =
-                FramebufferRebindingInfo::detect(&data.device, &data.ctx, &data.gl);
+            // 結合の復元は記録済みの論理結合から行う。viewport だけは GL 側の値でしか
+            // 表せないため、先に現在の値を保存する。
+            let viewport = save_viewport(&data.gl);
             debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
             debug!("Getting swap chain for {:?}", context_id);
@@ -907,11 +1004,24 @@ impl WebGLThread {
                 .get(context_id)
                 .expect("Where's the swap chain?");
 
+            // 内部 MSAA framebuffer の内容を現在の surface へ resolve してから swap する。
+            // resolve は色のみで、depth/stencil は移さない。
+            if let Some(msaa) = &data.state.msaa &&
+                let Some(surface) = surface_framebuffer(&data.device, &data.ctx)
+            {
+                let _ = blit_msaa_to_surface(&data.gl, msaa, surface);
+                debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+            }
+
             debug!("Swapping {:?}", context_id);
             let swap_result = swap_chain.swap_buffers(
                 &data.device,
                 &mut data.ctx,
-                if data.attributes.preserve_drawing_buffer {
+                // MSAA があるときは内部 framebuffer が内容を保持するため、surfman の
+                // front→back blit は不要であり、結合を崩すだけである。常に `No` にする。
+                if data.state.msaa.is_some() {
+                    PreserveBuffer::No
+                } else if data.attributes.preserve_drawing_buffer {
                     PreserveBuffer::Yes(&data.gl)
                 } else {
                     PreserveBuffer::No
@@ -934,6 +1044,17 @@ impl WebGLThread {
                         error!(
                             "swap_buffers: surface 再作成に失敗したため image を更新して次フレームで再試行する \
                              (context={context_id:?}, consecutive_failures={failures})"
+                        );
+                    }
+                    // 失敗時も結合と viewport を戻す。戻さないと次のコマンドが
+                    // 失敗した swap の途中で壊れた結合を見てしまう。
+                    restore_framebuffer_bindings(&data.gl, &data.device, &data.ctx, &data.state);
+                    restore_viewport(&data.gl, viewport);
+                    let err = drain_gl_errors(&data.gl);
+                    if err != gl::NO_ERROR {
+                        error!(
+                            "swap_buffers: surface 再作成の失敗後に残留 GL エラーがあった \
+                             (context={context_id:?}, error=0x{err:x})"
                         );
                     }
                     let old_surface = match data.device.context_surface_info(&data.ctx) {
@@ -992,13 +1113,21 @@ impl WebGLThread {
                     );
                 }
                 debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+                // `preserve_drawing_buffer` でないときは内部 MSAA framebuffer も clear する。
+                // `true` のときは内容を保持するため、どちらも clear しない。
+                if let Some(msaa) = &data.state.msaa {
+                    clear_msaa_framebuffer(&data.gl, msaa, alpha);
+                    debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+                }
             }
 
             // Rebind framebuffers as appropriate.
             // swap 成功時は clear 成否にかかわらず必ず復元する。復元しないと
-            // 破棄済みの FBO が束縛されたまま残る。
+            // 破棄済みの FBO が束縛されたまま残る。また surfman は新しい surface の
+            // framebuffer を bind したまま返すため、MSAA の有無にかかわらず必須である。
             debug!("Rebinding {:?}", context_id);
-            framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
+            restore_framebuffer_bindings(&data.gl, &data.device, &data.ctx, &data.state);
+            restore_viewport(&data.gl, viewport);
             debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
             let surface_info = match data.device.context_surface_info(&data.ctx) {
@@ -1271,8 +1400,23 @@ impl WebGLImpl {
                 width,
                 height,
                 border,
-            ) => unsafe {
-                gl.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border)
+            ) => {
+                let resolved = resolve_msaa_for_readback(gl, device, ctx, state);
+                unsafe {
+                    gl.copy_tex_image_2d(
+                        target,
+                        level,
+                        internal_format,
+                        x,
+                        y,
+                        width,
+                        height,
+                        border,
+                    )
+                };
+                if resolved {
+                    restore_read_binding_after_readback(gl, state);
+                }
             },
             WebGLCommand::CopyTexSubImage2D(
                 target,
@@ -1283,8 +1427,14 @@ impl WebGLImpl {
                 y,
                 width,
                 height,
-            ) => unsafe {
-                gl.copy_tex_sub_image_2d(target, level, xoffset, yoffset, x, y, width, height)
+            ) => {
+                let resolved = resolve_msaa_for_readback(gl, device, ctx, state);
+                unsafe {
+                    gl.copy_tex_sub_image_2d(target, level, xoffset, yoffset, x, y, width, height)
+                };
+                if resolved {
+                    restore_read_binding_after_readback(gl, state);
+                }
             },
             WebGLCommand::CullFace(mode) => unsafe { gl.cull_face(mode) },
             WebGLCommand::DepthFunc(func) => unsafe { gl.depth_func(func) },
@@ -1378,6 +1528,7 @@ impl WebGLImpl {
                 gl.polygon_offset(factor, units)
             },
             WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
+                let resolved = resolve_msaa_for_readback(gl, device, ctx, state);
                 let len = bytes_per_type(pixel_type) *
                     components_per_format(format) *
                     rect.size.area() as usize;
@@ -1395,6 +1546,9 @@ impl WebGLImpl {
                         glow::PixelPackData::Slice(Some(&mut pixels)),
                     )
                 };
+                if resolved {
+                    restore_read_binding_after_readback(gl, state);
+                }
                 let alpha_mode = match (attributes.alpha, attributes.premultiplied_alpha) {
                     (true, premultiplied) => SnapshotAlphaMode::Transparent { premultiplied },
                     (false, _) => SnapshotAlphaMode::Opaque,
@@ -1403,16 +1557,22 @@ impl WebGLImpl {
                     .send((GenericSharedMemory::from_vec(pixels), alpha_mode))
                     .unwrap();
             },
-            WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => unsafe {
-                gl.read_pixels(
-                    rect.origin.x,
-                    rect.origin.y,
-                    rect.size.width,
-                    rect.size.height,
-                    format,
-                    pixel_type,
-                    glow::PixelPackData::BufferOffset(offset as u32),
-                );
+            WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => {
+                let resolved = resolve_msaa_for_readback(gl, device, ctx, state);
+                unsafe {
+                    gl.read_pixels(
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height,
+                        format,
+                        pixel_type,
+                        glow::PixelPackData::BufferOffset(offset as u32),
+                    );
+                };
+                if resolved {
+                    restore_read_binding_after_readback(gl, state);
+                }
             },
             WebGLCommand::RenderbufferStorage(target, format, width, height) => unsafe {
                 gl.renderbuffer_storage(target, format, width, height)
@@ -1568,7 +1728,42 @@ impl WebGLImpl {
                 Self::create_shader(gl, shader_type, chan)
             },
             WebGLCommand::DeleteBuffer(id) => unsafe { gl.delete_buffer(id.glow()) },
-            WebGLCommand::DeleteFramebuffer(id) => unsafe { gl.delete_framebuffer(id.glow()) },
+            WebGLCommand::DeleteFramebuffer(id) => {
+                // READ 側だけに bind されている FBO を削除しても script 側は DRAW しか
+                // Default に戻さないため、記録した結合が削除済みの名前を指し続けないよう
+                // ここで Default に戻して実際の結合も張り直す。
+                let framebuffer = id.glow();
+                let read_was_framebuffer =
+                    state.read_binding == FramebufferBinding::Explicit(framebuffer);
+                let draw_was_framebuffer =
+                    state.draw_binding == FramebufferBinding::Explicit(framebuffer);
+                if read_was_framebuffer {
+                    state.read_binding = FramebufferBinding::Default;
+                }
+                if draw_was_framebuffer {
+                    state.draw_binding = FramebufferBinding::Default;
+                }
+                unsafe { gl.delete_framebuffer(framebuffer) };
+                if read_was_framebuffer {
+                    let default = resolve_framebuffer_binding(
+                        FramebufferBinding::Default,
+                        state,
+                        device,
+                        ctx,
+                    );
+                    unsafe { gl.bind_framebuffer(gl::READ_FRAMEBUFFER, default) };
+                }
+                if draw_was_framebuffer {
+                    let default = resolve_framebuffer_binding(
+                        FramebufferBinding::Default,
+                        state,
+                        device,
+                        ctx,
+                    );
+                    unsafe { gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, default) };
+                    state.restore_invariant(gl);
+                }
+            },
             WebGLCommand::DeleteRenderbuffer(id) => unsafe { gl.delete_renderbuffer(id.glow()) },
             WebGLCommand::DeleteTexture(id) => unsafe { gl.delete_texture(id.glow()) },
             WebGLCommand::DeleteProgram(id) => unsafe { gl.delete_program(id.glow()) },
@@ -1585,6 +1780,10 @@ impl WebGLImpl {
             WebGLCommand::BindTexture(target, id) => unsafe {
                 gl.bind_texture(target, id.map(WebGLTextureId::glow))
             },
+            // `antialias=true` の default framebuffer を src/dst にする blit は script 側
+            // （webgl2renderingcontext.rs）で `INVALID_OPERATION` になるため、内部 MSAA が
+            // ある READ 結合ではこのコマンドに到達しない。据え置きであり、resolve は
+            // present と readback の経路で行う。
             WebGLCommand::BlitFrameBuffer(
                 src_x0,
                 src_y0,
@@ -2850,12 +3049,24 @@ impl WebGLImpl {
                 }
             },
             WebGLCommand::ReadBuffer(buffer) => unsafe {
-                gl.read_buffer(Self::default_framebuffer_color_buffer(buffer, ctx, device))
+                gl.read_buffer(Self::default_framebuffer_color_buffer(
+                    buffer,
+                    ctx,
+                    device,
+                    state.msaa.is_some(),
+                ))
             },
             WebGLCommand::DrawBuffers(ref buffers) => {
                 let buffers: Vec<_> = buffers
                     .iter()
-                    .map(|&buffer| Self::default_framebuffer_color_buffer(buffer, ctx, device))
+                    .map(|&buffer| {
+                        Self::default_framebuffer_color_buffer(
+                            buffer,
+                            ctx,
+                            device,
+                            state.msaa.is_some(),
+                        )
+                    })
                     .collect();
                 unsafe { gl.draw_buffers(&buffers) }
             },
@@ -3166,33 +3377,50 @@ impl WebGLImpl {
         device: &Device,
         state: &mut GLState,
     ) {
-        let id = match request {
-            WebGLFramebufferBindingRequest::Explicit(id) => Some(id.glow()),
-            WebGLFramebufferBindingRequest::Default => {
-                device
-                    .context_surface_info(ctx)
-                    .unwrap()
-                    .expect("No surface attached!")
-                    .framebuffer_object
-            },
+        let binding = match request {
+            WebGLFramebufferBindingRequest::Explicit(id) => FramebufferBinding::Explicit(id.glow()),
+            WebGLFramebufferBindingRequest::Default => FramebufferBinding::Default,
         };
+        let id = resolve_framebuffer_binding(binding, state, device, ctx);
 
         debug!("WebGLImpl::bind_framebuffer: {:?}", id);
         unsafe { gl.bind_framebuffer(target, id) };
 
-        if (target == gl::FRAMEBUFFER) || (target == gl::DRAW_FRAMEBUFFER) {
-            state.drawing_to_default_framebuffer =
-                request == WebGLFramebufferBindingRequest::Default;
-            state.restore_invariant(gl);
+        // `FRAMEBUFFER` は READ と DRAW の両方を指す。alpha/depth/stencil の
+        // 偽装や write mask は DRAW 側で決まるため、不変条件の復元は DRAW が
+        // 変わるときだけ行う。
+        match target {
+            gl::FRAMEBUFFER => {
+                state.read_binding = binding;
+                state.draw_binding = binding;
+                state.restore_invariant(gl);
+            },
+            gl::READ_FRAMEBUFFER => {
+                state.read_binding = binding;
+            },
+            gl::DRAW_FRAMEBUFFER => {
+                state.draw_binding = binding;
+                state.restore_invariant(gl);
+            },
+            _ => {},
         }
     }
 
     /// Maps a WebGL default framebuffer color buffer to its GL name: when the surface is backed
     /// by a framebuffer object, GL rejects `BACK` and uses `COLOR_ATTACHMENT0` for the color
     /// buffer.
-    fn default_framebuffer_color_buffer(buffer: u32, ctx: &Context, device: &Device) -> u32 {
+    fn default_framebuffer_color_buffer(
+        buffer: u32,
+        ctx: &Context,
+        device: &Device,
+        msaa_active: bool,
+    ) -> u32 {
         if buffer != gl::BACK {
             return buffer;
+        }
+        // MSAA の default は内部 framebuffer なので `BACK` は無効である。
+        if msaa_active {
+            return gl::COLOR_ATTACHMENT0;
         }
         let surface_info = device
             .context_surface_info(ctx)
@@ -3682,9 +3910,11 @@ fn flip_pixels_y(
 /// 失敗と誤判定する。surface を作り直す直前に残留エラーを破棄し、内容を記録する。
 fn drain_pending_gl_errors(gl: &glow::Context, context_id: WebGLContextId, phase: &str) {
     let mut count = 0u32;
-    loop {
+    let mut hit_limit = true;
+    for _ in 0..16 {
         let error = unsafe { gl.get_error() };
         if error == gl::NO_ERROR {
+            hit_limit = false;
             break;
         }
         count += 1;
@@ -3694,6 +3924,9 @@ fn drain_pending_gl_errors(gl: &glow::Context, context_id: WebGLContextId, phase
     }
     if count > 8 {
         warn!("{phase}: 残留 GL エラーを {count} 件破棄 (context={context_id:?})");
+    }
+    if hit_limit {
+        warn!("{phase}: 残留 GL エラーが 16 件に達したため打ち切る (context={context_id:?})");
     }
 }
 
@@ -3762,76 +3995,308 @@ impl SurfmanContextAttributeFlagsConvert for GLContextAttributes {
     }
 }
 
-bitflags! {
-    struct FramebufferRebindingFlags: u8 {
-        const REBIND_READ_FRAMEBUFFER = 0x1;
-        const REBIND_DRAW_FRAMEBUFFER = 0x2;
+// 画素数で決まる MSAA の samples 数の上限。4x の renderbuffer は 1 画素あたり
+// samples 数の分だけメモリを消費するため、画素数が大きい canvas では 4x を避ける。
+// 400 万画素以下は 4、1600 万画素以下は 2 に落とし、それ以上は MSAA を作らない。
+// 1280x900（約 115 万画素）と 1920x1080（約 207 万画素）は 4x になる。
+fn msaa_samples_for_size(size: Size2D<i32>, max_samples: u32) -> u32 {
+    let pixels = u64::from(size.width.max(0) as u32) * u64::from(size.height.max(0) as u32);
+    let desired = if pixels <= 4_000_000 {
+        4
+    } else if pixels <= 16_000_000 {
+        2
+    } else {
+        0
+    };
+    desired.min(max_samples)
+}
+
+// 論理的な framebuffer 結合を実際に bind する native framebuffer へ解決する。
+// `Default` は MSAA があるとき内部 MSAA framebuffer、無いとき現在の surface の
+// framebuffer である。surface の取得に失敗した場合は `None`（default framebuffer）を返す。
+fn resolve_framebuffer_binding(
+    binding: FramebufferBinding,
+    state: &GLState,
+    device: &Device,
+    ctx: &Context,
+) -> Option<NativeFramebuffer> {
+    match binding {
+        FramebufferBinding::Explicit(framebuffer) => Some(framebuffer),
+        FramebufferBinding::Default => {
+            if let Some(msaa) = &state.msaa {
+                return Some(msaa.framebuffer);
+            }
+            device
+                .context_surface_info(ctx)
+                .ok()
+                .flatten()
+                .and_then(|info| info.framebuffer_object)
+        },
     }
 }
 
-struct FramebufferRebindingInfo {
-    flags: FramebufferRebindingFlags,
-    viewport: [GLint; 4],
+// 現在の context surface が指す framebuffer を返す。`Some(None)` は surface が
+// 存在し、その framebuffer が default framebuffer 0 であることを意味する
+// （ANGLE など `SurfaceInfo.framebuffer_object` が None のバックエンド）。
+// 外側の None は surface が無いこと。
+fn surface_framebuffer(device: &Device, ctx: &Context) -> Option<Option<NativeFramebuffer>> {
+    device
+        .context_surface_info(ctx)
+        .ok()
+        .flatten()
+        .map(|info| info.framebuffer_object)
 }
 
-impl FramebufferRebindingInfo {
-    fn detect(device: &Device, context: &Context, gl: &Gl) -> FramebufferRebindingInfo {
-        unsafe {
-            let read_framebuffer = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
-            let draw_framebuffer = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
+// swap/resize のあと、記録済みの READ/DRAW 結合を現在の実体へ戻す。
+// surfman は新しい surface を作るときに surface framebuffer を bind したまま返し、
+// `PreserveBuffer::Yes` でも結合を復元しないため、呼び出し側で常に戻す必要がある。
+// `Default` は現在の surface（MSAA がある場合は内部 MSAA framebuffer）に付け替え、
+// `Explicit` は記録したユーザー framebuffer に戻す。
+fn restore_framebuffer_bindings(gl: &Gl, device: &Device, ctx: &Context, state: &GLState) {
+    let read = resolve_framebuffer_binding(state.read_binding, state, device, ctx);
+    let draw = resolve_framebuffer_binding(state.draw_binding, state, device, ctx);
+    unsafe {
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, read);
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, draw);
+    }
+    state.restore_invariant(gl);
+}
 
-            let context_surface_framebuffer = device
-                .context_surface_info(context)
-                .unwrap()
-                .unwrap()
-                .framebuffer_object;
+fn save_viewport(gl: &Gl) -> [GLint; 4] {
+    let mut viewport = [0; 4];
+    unsafe { gl.get_parameter_i32_slice(gl::VIEWPORT, &mut viewport) };
+    viewport
+}
 
-            let mut flags = FramebufferRebindingFlags::empty();
-            if context_surface_framebuffer == read_framebuffer {
-                flags.insert(FramebufferRebindingFlags::REBIND_READ_FRAMEBUFFER);
-            }
-            if context_surface_framebuffer == draw_framebuffer {
-                flags.insert(FramebufferRebindingFlags::REBIND_DRAW_FRAMEBUFFER);
-            }
+fn restore_viewport(gl: &Gl, viewport: [GLint; 4]) {
+    unsafe { gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]) };
+}
 
-            let mut viewport = [0; 4];
-            gl.get_parameter_i32_slice(gl::VIEWPORT, &mut viewport);
-
-            FramebufferRebindingInfo { flags, viewport }
+// 残留 GL エラーを破棄し、最初に見つけたエラーを返す。
+// context lost では `getError` が同じ値を返し続けるため、上限を設けて打ち切る。
+fn drain_gl_errors(gl: &Gl) -> u32 {
+    let mut first = gl::NO_ERROR;
+    for _ in 0..16 {
+        let err = unsafe { gl.get_error() };
+        if err == gl::NO_ERROR {
+            return first;
+        }
+        if first == gl::NO_ERROR {
+            first = err;
         }
     }
+    warn!("GL エラーが 16 件を超えたため drain を打ち切る (context lost の可能性)");
+    first
+}
 
-    fn apply(self, device: &Device, context: &Context, gl: &Gl) {
-        if self.flags.is_empty() {
-            return;
-        }
-
-        let context_surface_framebuffer = device
-            .context_surface_info(context)
-            .unwrap()
-            .unwrap()
-            .framebuffer_object;
-        if self
-            .flags
-            .contains(FramebufferRebindingFlags::REBIND_READ_FRAMEBUFFER)
-        {
-            unsafe { gl.bind_framebuffer(gl::READ_FRAMEBUFFER, context_surface_framebuffer) };
-        }
-        if self
-            .flags
-            .contains(FramebufferRebindingFlags::REBIND_DRAW_FRAMEBUFFER)
-        {
-            unsafe { gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, context_surface_framebuffer) };
-        }
-
-        unsafe {
-            gl.viewport(
-                self.viewport[0],
-                self.viewport[1],
-                self.viewport[2],
-                self.viewport[3],
-            )
+// 内部 MSAA framebuffer を作る。色は RGBA8、depth/stencil は DEPTH24_STENCIL8 の
+// multisample renderbuffer で、どちらも指定 samples で確保する。
+// 生成や添付の失敗、framebuffer 不完全の場合は作った資源を削除して `None` を返し、
+// 残留 GL エラーも破棄する（呼び出し側は debug の `get_error() == NO_ERROR` を前提にする）。
+fn create_msaa_framebuffer(gl: &Gl, size: Size2D<i32>, samples: u32) -> Option<MsaaFramebuffer> {
+    if samples < 2 {
+        return None;
+    }
+    let old_renderbuffer = unsafe { gl.get_parameter_renderbuffer(gl::RENDERBUFFER_BINDING) };
+    unsafe {
+        let framebuffer = match gl.create_framebuffer() {
+            Ok(framebuffer) => framebuffer,
+            Err(err) => {
+                warn!("MSAA framebuffer の生成に失敗した: {err}");
+                gl.bind_renderbuffer(gl::RENDERBUFFER, old_renderbuffer);
+                drain_gl_errors(gl);
+                return None;
+            },
         };
+        let make_renderbuffer = |gl: &Gl, internal_format: u32| {
+            match gl.create_renderbuffer() {
+                Ok(renderbuffer) => {
+                    gl.bind_renderbuffer(gl::RENDERBUFFER, Some(renderbuffer));
+                    gl.renderbuffer_storage_multisample(
+                        gl::RENDERBUFFER,
+                        samples as i32,
+                        internal_format,
+                        size.width,
+                        size.height,
+                    );
+                    Some(renderbuffer)
+                },
+                Err(err) => {
+                    warn!("MSAA renderbuffer の生成に失敗した: {err}");
+                    None
+                },
+            }
+        };
+        let color = make_renderbuffer(gl, gl::RGBA8);
+        let depth_stencil = make_renderbuffer(gl, gl::DEPTH24_STENCIL8);
+        let (Some(color), Some(depth_stencil)) = (color, depth_stencil) else {
+            if let Some(color) = color {
+                gl.delete_renderbuffer(color);
+            }
+            if let Some(depth_stencil) = depth_stencil {
+                gl.delete_renderbuffer(depth_stencil);
+            }
+            gl.delete_framebuffer(framebuffer);
+            gl.bind_renderbuffer(gl::RENDERBUFFER, old_renderbuffer);
+            drain_gl_errors(gl);
+            return None;
+        };
+
+        gl.bind_framebuffer(gl::FRAMEBUFFER, Some(framebuffer));
+        gl.framebuffer_renderbuffer(
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::RENDERBUFFER,
+            Some(color),
+        );
+        gl.framebuffer_renderbuffer(
+            gl::FRAMEBUFFER,
+            gl::DEPTH_STENCIL_ATTACHMENT,
+            gl::RENDERBUFFER,
+            Some(depth_stencil),
+        );
+        gl.bind_renderbuffer(gl::RENDERBUFFER, None);
+        let status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+        let err = drain_gl_errors(gl);
+        if status != gl::FRAMEBUFFER_COMPLETE || err != gl::NO_ERROR {
+            warn!(
+                "MSAA framebuffer が使えないため MSAA を無効にする \
+                 (size={size:?}, samples={samples}, status=0x{status:x}, error=0x{err:x})"
+            );
+            gl.delete_framebuffer(framebuffer);
+            gl.delete_renderbuffer(color);
+            gl.delete_renderbuffer(depth_stencil);
+            gl.bind_renderbuffer(gl::RENDERBUFFER, old_renderbuffer);
+            return None;
+        }
+        gl.bind_renderbuffer(gl::RENDERBUFFER, old_renderbuffer);
+
+        Some(MsaaFramebuffer {
+            framebuffer,
+            color,
+            depth_stencil,
+            size,
+            samples,
+        })
+    }
+}
+
+fn delete_msaa_framebuffer(gl: &Gl, msaa: &MsaaFramebuffer) {
+    unsafe {
+        gl.delete_framebuffer(msaa.framebuffer);
+        gl.delete_renderbuffer(msaa.color);
+        gl.delete_renderbuffer(msaa.depth_stencil);
+    }
+}
+
+// 内部 MSAA framebuffer を黒・depth=1・stencil=0 で clear する。
+// 結合と viewport、write mask、scissor はこの関数で変えるため、呼び出し側は
+// 必要な結合と viewport をあとで戻す必要がある。
+fn clear_msaa_framebuffer(gl: &Gl, msaa: &MsaaFramebuffer, has_alpha: bool) {
+    let rasterizer_discard = unsafe { gl.is_enabled(gl::RASTERIZER_DISCARD) };
+    unsafe {
+        gl.bind_framebuffer(gl::FRAMEBUFFER, Some(msaa.framebuffer));
+        gl.viewport(0, 0, msaa.size.width, msaa.size.height);
+        gl.disable(gl::SCISSOR_TEST);
+        gl.disable(gl::RASTERIZER_DISCARD);
+        gl.color_mask(true, true, true, true);
+        gl.depth_mask(true);
+        gl.stencil_mask(u32::MAX);
+        gl.clear_color(0., 0., 0., if has_alpha { 0. } else { 1. });
+        gl.clear_depth(1.);
+        gl.clear_stencil(0);
+        gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT);
+        if rasterizer_discard {
+            gl.enable(gl::RASTERIZER_DISCARD);
+        }
+    }
+    let err = drain_gl_errors(gl);
+    if err != gl::NO_ERROR {
+        error!("MSAA framebuffer の clear に失敗した: error=0x{err:x}");
+    }
+}
+
+// 内部 MSAA framebuffer の色だけを surface framebuffer へ resolve する。
+// depth/stencil は WebRender が読まず、ES 3.0 の depth resolve は実装差が大きいため移さない。
+// `glBlitFramebuffer` は scissor の影響を受けるため退避して無効化し、READ/DRAW 結合と
+// scissor は前の状態へ戻す。失敗した場合は残留 GL エラーを破棄して `false` を返す。
+// `surface` の `None` は default framebuffer 0 を意味する（ANGLE など）。
+fn blit_msaa_to_surface(
+    gl: &Gl,
+    msaa: &MsaaFramebuffer,
+    surface: Option<NativeFramebuffer>,
+) -> bool {
+    unsafe {
+        let scissor_enabled = gl.is_enabled(gl::SCISSOR_TEST);
+        let rasterizer_discard = gl.is_enabled(gl::RASTERIZER_DISCARD);
+        let read_binding = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
+        let draw_binding = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
+        gl.disable(gl::SCISSOR_TEST);
+        gl.disable(gl::RASTERIZER_DISCARD);
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(msaa.framebuffer));
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, surface);
+        gl.blit_framebuffer(
+            0,
+            0,
+            msaa.size.width,
+            msaa.size.height,
+            0,
+            0,
+            msaa.size.width,
+            msaa.size.height,
+            gl::COLOR_BUFFER_BIT,
+            gl::NEAREST,
+        );
+        let err = drain_gl_errors(gl);
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, read_binding);
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, draw_binding);
+        if scissor_enabled {
+            gl.enable(gl::SCISSOR_TEST);
+        } else {
+            gl.disable(gl::SCISSOR_TEST);
+        }
+        if rasterizer_discard {
+            gl.enable(gl::RASTERIZER_DISCARD);
+        } else {
+            gl.disable(gl::RASTERIZER_DISCARD);
+        }
+        if err != gl::NO_ERROR {
+            error!(
+                "MSAA resolve (blitFramebuffer) に失敗した \
+                 (size={:?}, samples={}, error=0x{err:x})",
+                msaa.size, msaa.samples
+            );
+            return false;
+        }
+        true
+    }
+}
+
+// readback の前に内部 MSAA を surface へ resolve し、READ 結合を surface へ差し替える。
+// 戻り値が `true` のときは読み戻しの直後に READ 結合を MSAA へ戻す必要がある。
+// READ がユーザー framebuffer のときや MSAA が無いときは何もしない。
+fn resolve_msaa_for_readback(gl: &Gl, device: &Device, ctx: &Context, state: &GLState) -> bool {
+    if !matches!(state.read_binding, FramebufferBinding::Default) {
+        return false;
+    }
+    let Some(msaa) = &state.msaa else {
+        return false;
+    };
+    let Some(surface) = surface_framebuffer(device, ctx) else {
+        warn!("readback 用 MSAA resolve の対象となる surface が無い");
+        return false;
+    };
+    // resolve に失敗しても READ を surface へ差し替える。multisample framebuffer への
+    // readPixels や copyTexImage は無効な操作になるため、そのまま読むより surface の
+    // 内容を読む方が存在しないデータよりましである。
+    let _ = blit_msaa_to_surface(gl, msaa, surface);
+    unsafe { gl.bind_framebuffer(gl::READ_FRAMEBUFFER, surface) };
+    true
+}
+
+fn restore_read_binding_after_readback(gl: &Gl, state: &GLState) {
+    if let Some(msaa) = &state.msaa {
+        unsafe { gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(msaa.framebuffer)) };
     }
 }
 
@@ -4041,6 +4506,21 @@ mod tests {
                 data_type
             );
         }
+    }
+
+    // 画素数で決まる MSAA samples の上限（内部 MSAA framebuffer のメモリ上限）を確認する。
+    #[test]
+    fn msaa_samples_respects_pixel_budget() {
+        // 1280x900 と 1920x1080 は 400 万画素以下なので 4x。
+        assert_eq!(msaa_samples_for_size(Size2D::new(1280, 900), 4), 4);
+        assert_eq!(msaa_samples_for_size(Size2D::new(1920, 1080), 4), 4);
+        // 3840x2160 は 400 万画素を超えるため 2x に落とす。
+        assert_eq!(msaa_samples_for_size(Size2D::new(3840, 2160), 4), 2);
+        // 1600 万画素を超える場合は MSAA を作らない。
+        assert_eq!(msaa_samples_for_size(Size2D::new(5000, 4000), 4), 0);
+        // デバイス側の上限が小さい場合はそちらに合わせる。
+        assert_eq!(msaa_samples_for_size(Size2D::new(1280, 900), 2), 2);
+        assert_eq!(msaa_samples_for_size(Size2D::new(1280, 900), 0), 0);
     }
 
     // `image_transfer_data_types()` に載っている組は `Some` になり、

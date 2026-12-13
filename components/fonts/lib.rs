@@ -30,6 +30,7 @@ pub use fonts_traits::*;
 pub(crate) use glyph::*;
 pub use glyph::{GlyphInfo, ShapedText, ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};
 use icu_locale_core::subtags::Language;
+use malloc_size_of_derive::MallocSizeOf;
 pub use platform::font_list::fallback_font_families;
 pub(crate) use shapers::*;
 pub use system_font_service::SystemFontService;
@@ -37,7 +38,7 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji, emoji};
 
 /// Whether or not font fallback selection prefers the emoji or text representation
 /// of a character. If `None` then either presentation is acceptable.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub(crate) enum EmojiPresentationPreference {
     None,
     Text,
@@ -48,6 +49,14 @@ pub(crate) enum EmojiPresentationPreference {
 pub struct FallbackFontSelectionOptions {
     pub(crate) character: char,
     pub(crate) presentation_preference: EmojiPresentationPreference,
+    /// Whether a color emoji font may be used when no text font has the glyph.
+    ///
+    /// Characters such as U+1F590 (🖐) are `Emoji=Yes` but not
+    /// `Emoji_Presentation`, so their default presentation is text. Some of
+    /// them have no glyph in any installed text font, and refusing color fonts
+    /// outright makes them tofu. Keep this `false` when an explicit text
+    /// presentation selector (U+FE0E) was found.
+    pub(crate) emoji_fallback_allowed: bool,
     pub(crate) language: Language,
 }
 
@@ -56,6 +65,7 @@ impl Default for FallbackFontSelectionOptions {
         Self {
             character: ' ',
             presentation_preference: EmojiPresentationPreference::None,
+            emoji_fallback_allowed: true,
             language: Language::UNKNOWN,
         }
     }
@@ -63,6 +73,8 @@ impl Default for FallbackFontSelectionOptions {
 
 impl FallbackFontSelectionOptions {
     pub fn new(character: char, next_character: Option<char>, language: Language) -> Self {
+        let emoji_fallback_allowed =
+            !matches!(next_character, Some(c) if emoji::is_text_presentation_selector(c));
         let presentation_preference = match next_character {
             Some(next_character) if emoji::is_emoji_presentation_selector(next_character) => {
                 EmojiPresentationPreference::Emoji
@@ -84,12 +96,18 @@ impl FallbackFontSelectionOptions {
             {
                 EmojiPresentationPreference::Emoji
             },
+            // Regional indicator symbols form emoji flag sequences when paired.
+            // Android keeps flags in a separate color font (`NotoColorEmojiFlags.ttf`)
+            // that text fonts do not cover, so prefer the emoji font for them even
+            // though they are not Emoji_Presentation by themselves.
+            _ if emoji::is_regional_indicator(character) => EmojiPresentationPreference::Emoji,
             _ if character.is_emoji_char() => EmojiPresentationPreference::Text,
             _ => EmojiPresentationPreference::None,
         };
         Self {
             character,
             presentation_preference,
+            emoji_fallback_allowed,
             language,
         }
     }
