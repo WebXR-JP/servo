@@ -15,8 +15,8 @@ use style::values::computed::{
 
 use super::xml::{Attribute, Node};
 use crate::{
-    FallbackFontSelectionOptions, FontIdentifier, FontTemplate, FontTemplateDescriptor,
-    LocalFontIdentifier, LowercaseFontFamilyName,
+    EmojiPresentationPreference, FallbackFontSelectionOptions, FontIdentifier, FontTemplate,
+    FontTemplateDescriptor, LocalFontIdentifier, LowercaseFontFamilyName,
 };
 
 static FONT_LIST: LazyLock<FontList> = LazyLock::new(FontList::new);
@@ -254,6 +254,15 @@ impl FontList {
     //     <font weight="400" style="normal">Roboto-Regular.ttf</font>
     // </family>
     fn parse_family(familyset: &[Node], attrs: &[Attribute], out: &mut Vec<FontFamily>) {
+        // `ignore="true"` の family（例: NotoColorEmojiLegacy）は使わない。
+        // 同じ名前の family が複数あるとき最初のものだけが引かれるため、
+        // 先に無視しておかないと古いフォントを選んでしまう。
+        if Self::find_attrib("ignore", attrs)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            return;
+        }
+
         // Fallback to old Android API v17 xml format if required
         let using_api_17 = familyset.iter().any(|node| match node {
             Node::Element { name, .. } => name.local_name == "nameset",
@@ -264,9 +273,16 @@ impl FontList {
             return;
         }
 
-        // Parse family name
+        // Parse family name. Families without a name (e.g. Android's
+        // language-tagged fallbacks such as `<family lang="ja">`) are keyed by
+        // their `lang` attribute so that `fallback_font_families` can request
+        // them by name. Without this, CJK-only fallbacks in `/system/etc/fonts.xml`
+        // are dropped and Japanese text renders as tofu.
         let name = if let Some(name) = Self::find_attrib("name", attrs) {
             name
+        } else if let Some(lang) = Self::find_attrib("lang", attrs) {
+            // `zh-Hant,zh-Bopo` のような複数タグは先頭だけを使う。
+            format!("lang:{}", lang.split(',').next().unwrap_or("").trim())
         } else {
             return;
         };
@@ -484,6 +500,13 @@ where
 pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'static str> {
     let mut families = vec![];
 
+    // 絵文字の既定表示が要求されたら先に絵文字フォントを試す。Android の
+    // `/system/etc/fonts.xml` では `<family lang="und-Zsye">` が名前を持たず、
+    // `parse_family` が `lang:` 接頭辞の名前を付ける。
+    if options.presentation_preference == EmojiPresentationPreference::Emoji {
+        families.push("lang:und-Zsye");
+    }
+
     if let Some(block) = options.character.block() {
         match block {
             UnicodeBlock::Armenian => {
@@ -563,6 +586,10 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
 
             _ => {
                 if is_cjk(options.character) {
+                    // Android の `/system/etc/fonts.xml` では CJK のフォールバックが
+                    // `<family lang="ja">` のように名前を持たない。`parse_family` が
+                    // `lang:` 接頭辞の名前を付けるので、まずそれを要求する。
+                    families.push("lang:ja");
                     families.push("MotoyaLMaru");
                     families.push("Noto Sans CJK JP");
                     families.push("Droid Sans Japanese");
