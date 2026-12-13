@@ -290,7 +290,25 @@ impl FontList {
             // `zh-Hant,zh-Bopo` のような複数タグは先頭だけを使う。
             format!("lang:{}", lang.split(',').next().unwrap_or("").trim())
         } else {
-            return;
+            // 名前も lang も持たない family がある。Android の
+            // `NotoSansSymbols-Regular-Subsetted.ttf` は記号のフォールバックで、
+            // `<family lang="und-Zsym">` の Subsetted2 と合わせて ⚠ や ✈ などを
+            // モノクロで描く（Chrome もこれを使う）。記号フォントだけを
+            // `lang:und-Zsym` として取り込み、Roboto の既定 family などは
+            // 従来どおり捨てる。
+            let has_symbols = familyset.iter().any(|node| match node {
+                Node::Element {
+                    name,
+                    children,
+                    ..
+                } if name.local_name == "font" => Self::text_content(children)
+                    .is_some_and(|filename| filename.contains("NotoSansSymbols")),
+                _ => false,
+            });
+            if !has_symbols {
+                return;
+            }
+            "lang:und-Zsym".to_string()
         };
 
         let mut fonts = Vec::new();
@@ -608,7 +626,20 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
         }
     }
 
+    // 記号のフォールバック。⚠ や ✈ など、絵文字にもなるが既定はテキストの
+    // 文字は、このフォントでモノクロ表示する（Chrome と同じ）。
+    families.push("lang:und-Zsym");
     families.push("Droid Sans Fallback");
+
+    // テキスト既定の絵文字（U+1F590 🖐 など、Emoji=Yes だが
+    // Emoji_Presentation ではない文字）は、どのテキストフォントにもグリフが
+    // 無い場合に限り色付き絵文字で表示する。U+FE0E が付いている場合は
+    // `emoji_fallback_allowed` が false になり、ここには到達しない。
+    if options.presentation_preference != EmojiPresentationPreference::Emoji &&
+        options.emoji_fallback_allowed
+    {
+        families.push("lang:und-Zsye");
+    }
     families
 }
 
