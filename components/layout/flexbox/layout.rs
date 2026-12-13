@@ -1572,9 +1572,12 @@ impl InitialFlexLineLayout<'_> {
                     .item
                     .inline_content_sizes(flex_context, item.used_main_size),
             };
-            let used_cross_size =
-                item.item
-                    .used_cross_size(cross_axis, final_line_cross_size, get_content_size);
+            let used_cross_size = item.item.used_cross_size(
+                cross_axis,
+                item.used_main_size,
+                final_line_cross_size,
+                get_content_size,
+            );
             item_used_cross_sizes.push(used_cross_size);
 
             // “If the flex item has `align-self: stretch`, redo layout for its contents,
@@ -1798,6 +1801,21 @@ impl FlexItem<'_> {
             item_is_horizontal,
             flex_axis,
         );
+
+        // For a non-replaced flex item with an `auto` cross size, the used block size can be
+        // derived from the used inline size via the preferred aspect ratio.
+        // `tentative_block_content_size()` only does this for replaced elements, so do the
+        // transfer here after the main size has been resolved.
+        let used_cross_size_override = used_cross_size_override.or_else(|| {
+            if !cross_axis_is_item_block_axis ||
+                matches!(self.automatic_cross_size, Size::Stretch) ||
+                !self.content_cross_sizes.preferred.is_initial()
+            {
+                return None;
+            }
+            self.preferred_aspect_ratio
+                .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, used_main_size))
+        });
 
         let (inline_size, block_size) = if cross_axis_is_item_block_axis {
             let cross_size = match used_cross_size_override {
@@ -2176,9 +2194,25 @@ impl FlexItem<'_> {
     fn used_cross_size(
         &self,
         cross_axis: LogicalAxis,
+        used_main_size: Au,
         line_cross_size: Au,
         get_content_size: impl FnOnce() -> ContentSizes,
     ) -> Au {
+        // For a non-replaced flex item with an `auto` cross size, the preferred aspect ratio
+        // transfers the used main size to the cross size. Use it as the content size so that
+        // min/max cross sizes are still applied by `Sizes::resolve()`.
+        let get_content_size = || {
+            if self.content_cross_sizes.preferred.is_initial() &&
+                !matches!(self.automatic_cross_size, Size::Stretch)
+            {
+                if let Some(ratio) = self.preferred_aspect_ratio {
+                    return ratio
+                        .compute_dependent_size(cross_axis, used_main_size)
+                        .into();
+                }
+            }
+            get_content_size()
+        };
         self.content_cross_sizes.resolve(
             cross_axis,
             self.automatic_cross_size,
@@ -2205,6 +2239,7 @@ impl FlexItem<'_> {
         match flex_context.config.flex_axis {
             FlexAxis::Column => Some(self.used_cross_size(
                 LogicalAxis::Inline,
+                used_main_size,
                 line_cross_size,
                 || self.inline_content_sizes(flex_context, used_main_size),
             )),
@@ -2213,11 +2248,15 @@ impl FlexItem<'_> {
             // resolution, it's exact when intrinsic minimum or maximum sizes are involved.
             FlexAxis::Row => {
                 let mut needs_content_size = false;
-                let used_cross_size =
-                    self.used_cross_size(LogicalAxis::Block, line_cross_size, || {
+                let used_cross_size = self.used_cross_size(
+                    LogicalAxis::Block,
+                    used_main_size,
+                    line_cross_size,
+                    || {
                         needs_content_size = true;
                         ContentSizes::default()
-                    });
+                    },
+                );
                 (!needs_content_size).then_some(used_cross_size)
             },
         }
