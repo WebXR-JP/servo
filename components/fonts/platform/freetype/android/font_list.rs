@@ -232,10 +232,16 @@ impl FontList {
         }
     }
 
-    fn find_family(&self, name: &str) -> Option<&FontFamily> {
+    /// Returns every family with the given name in declaration order.
+    ///
+    /// Android's `fonts.xml` often declares several families with the same
+    /// name (for example two separate `lang="und-Zsye"` emoji fonts, or two
+    /// `lang="ja"` fallbacks) and they are meant to be tried in order. Using
+    /// `find` here would make everything after the first family unreachable.
+    fn find_families<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FontFamily> + 'a {
         self.families
             .iter()
-            .find(|family| family.name.eq_ignore_ascii_case(name))
+            .filter(move |family| family.name.eq_ignore_ascii_case(name))
     }
 
     fn find_alias(&self, name: &str) -> Option<&FontAlias> {
@@ -476,15 +482,19 @@ where
         ));
     };
 
-    if let Some(family) = FONT_LIST.find_family(family_name) {
+    let mut found_family = false;
+    for family in FONT_LIST.find_families(family_name) {
+        found_family = true;
         for font in &family.fonts {
             produce_font(font);
         }
+    }
+    if found_family {
         return;
     }
 
     if let Some(alias) = FONT_LIST.find_alias(family_name) {
-        if let Some(family) = FONT_LIST.find_family(&alias.to) {
+        for family in FONT_LIST.find_families(&alias.to) {
             for font in &family.fonts {
                 match (alias.weight, font.weight) {
                     (None, _) => produce_font(font),

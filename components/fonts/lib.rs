@@ -84,6 +84,11 @@ impl FallbackFontSelectionOptions {
             {
                 EmojiPresentationPreference::Emoji
             },
+            // Regional indicator symbols form emoji flag sequences when paired.
+            // Android keeps flags in a separate color font (`NotoColorEmojiFlags.ttf`)
+            // that text fonts do not cover, so prefer the emoji font for them even
+            // though they are not Emoji_Presentation by themselves.
+            _ if emoji::is_regional_indicator(character) => EmojiPresentationPreference::Emoji,
             _ if character.is_emoji_char() => EmojiPresentationPreference::Text,
             _ => EmojiPresentationPreference::None,
         };
