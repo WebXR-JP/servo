@@ -109,6 +109,10 @@ impl Param {
         }
     }
 
+    pub(crate) fn has_pending_events(&self) -> bool {
+        self.current_event < self.events.len()
+    }
+
     fn get_previous_event(&self, index: usize) -> Option<&AutomationEvent> {
         if index > 0 {
             self.events.get(index - 1)

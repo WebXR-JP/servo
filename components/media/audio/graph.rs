@@ -119,6 +119,9 @@ pub struct AudioGraph {
     dest_id: NodeId,
     dests: Vec<NodeId>,
     listener_id: NodeId,
+    topology_dirty: bool,
+    cached_cycle_nodes: FxHashSet<NodeIndex<DefaultIx>>,
+    cached_visit_order: Vec<NodeIndex<DefaultIx>>,
 }
 
 pub(crate) struct Node {
@@ -190,11 +193,15 @@ impl AudioGraph {
             dest_id,
             dests: vec![dest_id],
             listener_id,
+            topology_dirty: true,
+            cached_cycle_nodes: FxHashSet::default(),
+            cached_visit_order: Vec::new(),
         }
     }
 
     /// Create a node, obtain its id
     pub(crate) fn add_node(&mut self, node: Box<dyn AudioNodeEngine>) -> NodeId {
+        self.topology_dirty = true;
         NodeId(self.graph.add_node(Node::new(node)))
     }
 
@@ -222,6 +229,7 @@ impl AudioGraph {
             self.graph
                 .add_edge(out.node().0, inp.node().0, Edge::new(inp.1, out.1));
         }
+        self.topology_dirty = true;
     }
 
     /// Disconnect all outgoing connections from a node
@@ -229,8 +237,11 @@ impl AudioGraph {
     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect>
     pub fn disconnect_all_from(&mut self, node: NodeId) {
         let edges = self.graph.edges(node.0).map(|e| e.id()).collect::<Vec<_>>();
-        for edge in edges {
-            self.graph.remove_edge(edge);
+        if !edges.is_empty() {
+            for edge in edges {
+                self.graph.remove_edge(edge);
+            }
+            self.topology_dirty = true;
         }
     }
 
@@ -243,15 +254,18 @@ impl AudioGraph {
             .edges(out.node().0)
             .map(|e| (e.id(), e.target()))
             .collect();
-        for (edge, to) in candidates {
-            let mut e = self
-                .graph
-                .remove_edge(edge)
-                .expect("Edge index is known to exist");
-            e.remove_by_output(out.1);
-            if !e.connections.is_empty() {
-                self.graph.add_edge(out.node().0, to, e);
+        if !candidates.is_empty() {
+            for (edge, to) in candidates {
+                let mut e = self
+                    .graph
+                    .remove_edge(edge)
+                    .expect("Edge index is known to exist");
+                e.remove_by_output(out.1);
+                if !e.connections.is_empty() {
+                    self.graph.add_edge(out.node().0, to, e);
+                }
             }
+            self.topology_dirty = true;
         }
     }
 
@@ -266,6 +280,7 @@ impl AudioGraph {
             .map(|e| e.id());
         if let Some(i) = edge {
             self.graph.remove_edge(i);
+            self.topology_dirty = true;
         }
     }
 
@@ -287,6 +302,7 @@ impl AudioGraph {
             if !e.connections.is_empty() {
                 self.graph.add_edge(out.node().0, to.0, e);
             }
+            self.topology_dirty = true;
         }
     }
 
@@ -310,6 +326,7 @@ impl AudioGraph {
             if !e.connections.is_empty() {
                 self.graph.add_edge(node.0, inp.node().0, e);
             }
+            self.topology_dirty = true;
         }
     }
 
@@ -336,6 +353,7 @@ impl AudioGraph {
             if !e.connections.is_empty() {
                 self.graph.add_edge(out.node().0, inp.node().0, e);
             }
+            self.topology_dirty = true;
         }
     }
 
@@ -349,6 +367,7 @@ impl AudioGraph {
     /// Add additional terminator nodes
     pub fn add_extra_dest(&mut self, dest: NodeId) {
         self.dests.push(dest);
+        self.topology_dirty = true;
     }
 
     /// Get the id of the AudioListener in this graph
@@ -362,33 +381,40 @@ impl AudioGraph {
         self.listener_id
     }
 
+    fn rebuild_topology_if_needed(&mut self) {
+        if !self.topology_dirty {
+            return;
+        }
+        self.cached_cycle_nodes = self.detect_nodes_in_cycles();
+        self.cached_visit_order.clear();
+        let reversed = Reversed(&self.graph);
+        let mut visit = DfsPostOrder::empty(reversed);
+        for dest in &self.dests {
+            visit.move_to(dest.0);
+            while let Some(ix) = visit.next(reversed) {
+                self.cached_visit_order.push(ix);
+            }
+        }
+        self.topology_dirty = false;
+    }
+
     /// For a given block, process all the data on this graph
     ///
     /// This implements steps 4.2 and parts of 4.4 from
     /// <https://webaudio.github.io/web-audio-api/#rendering-loop>
     pub fn process(&mut self, info: &BlockInfo) -> Chunk {
         // Step 4.2. Order the AudioNodes of the BaseAudioContext to be processed.
-        let cycle_nodes = self.detect_nodes_in_cycles();
-
-        // DFS post order: Children are processed before their parent,
-        // which is exactly what we need since the parent depends on the
-        // children's output
-        //
-        // This will only visit each node once
-        let reversed = Reversed(&self.graph);
+        self.rebuild_topology_if_needed();
 
         let mut blocks: SmallVec<[SmallVec<[Block; 1]>; 1]> = SmallVec::new();
         let mut output_counts: SmallVec<[u32; 1]> = SmallVec::new();
 
-        let mut visit = DfsPostOrder::empty(reversed);
-
-        for dest in &self.dests {
-            visit.move_to(dest.0);
-
-            while let Some(ix) = visit.next(reversed) {
+        for idx in 0..self.cached_visit_order.len() {
+            let ix = self.cached_visit_order[idx];
+            {
                 let mut curr = self.graph[ix].node.borrow_mut();
 
-                if cycle_nodes.contains(&ix) {
+                if !self.cached_cycle_nodes.is_empty() && self.cached_cycle_nodes.contains(&ix) {
                     // Step 4.2.7. If nodes contains cycles, mute all the AudioNodes
                     // that are part of this cycle, and remove them from nodes.
                     let chunk = curr.as_mut().mute_node();
@@ -646,5 +672,207 @@ impl Connection {
             output_idx,
             cache: RefCell::new(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::audio_node::{AudioNodeMessage, AudioScheduledSourceNodeMessage, ChannelInfo};
+    use crate::biquad_filter_node::{BiquadFilterNode, BiquadFilterNodeOptions};
+    use crate::block::{FRAMES_PER_BLOCK, Tick};
+    use crate::buffer_source_node::{AudioBuffer, AudioBufferSourceNode, AudioBufferSourceNodeOptions};
+    use crate::delay_node::{DelayNode, DelayNodeOptions};
+    use crate::gain_node::{GainNode, GainNodeOptions};
+    use crate::stereo_panner::{StereoPannerNode, StereoPannerOptions};
+
+    fn info_at(block_idx: u64, sample_rate: f32) -> BlockInfo {
+        let frame = Tick(block_idx * FRAMES_PER_BLOCK.0);
+        BlockInfo {
+            sample_rate,
+            frame,
+            time: frame.0 as f64 / sample_rate as f64,
+        }
+    }
+
+    #[test]
+    fn acyclic_graph_caches_topology_across_quanta() {
+        let mut graph = AudioGraph::new(2);
+        let ch = ChannelInfo::default();
+        let buf = Arc::new(AudioBuffer::from_buffer(vec![0.5_f32; 1024], 44100.));
+        let mut src = AudioBufferSourceNode::new(
+            AudioBufferSourceNodeOptions {
+                buffer: Some(buf),
+                loop_enabled: true,
+                ..Default::default()
+            },
+            ch,
+        );
+        src.message(
+            AudioNodeMessage::AudioScheduledSourceNode(AudioScheduledSourceNodeMessage::Start(0.0)),
+            44100.,
+        );
+        let src_id = graph.add_node(Box::new(src));
+        let gain_id = graph.add_node(Box::new(GainNode::new(GainNodeOptions { gain: 0.5 }, ch)));
+        graph.add_edge(src_id.output(0), gain_id.input(0));
+        graph.add_edge(gain_id.output(0), graph.dest_id().input(0));
+
+        assert!(graph.topology_dirty);
+        let out0 = graph.process(&info_at(0, 44100.));
+        assert!(!graph.topology_dirty);
+        assert!(graph.cached_cycle_nodes.is_empty());
+        assert!(!graph.cached_visit_order.is_empty());
+        assert!((out0.blocks[0].data_chan(0)[0] - 0.25).abs() < 1e-6);
+
+        let out1 = graph.process(&info_at(1, 44100.));
+        assert!(!graph.topology_dirty);
+        assert!((out1.blocks[0].data_chan(0)[0] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cycle_mutes_and_recovers_after_disconnect() {
+        let mut graph = AudioGraph::new(2);
+        let ch = ChannelInfo::default();
+        let buf = Arc::new(AudioBuffer::from_buffer(vec![0.4_f32; 1024], 44100.));
+        let mut src = AudioBufferSourceNode::new(
+            AudioBufferSourceNodeOptions {
+                buffer: Some(buf),
+                loop_enabled: true,
+                ..Default::default()
+            },
+            ch,
+        );
+        src.message(
+            AudioNodeMessage::AudioScheduledSourceNode(AudioScheduledSourceNodeMessage::Start(0.0)),
+            44100.,
+        );
+        let src_id = graph.add_node(Box::new(src));
+        let g1 = graph.add_node(Box::new(GainNode::new(GainNodeOptions { gain: 1.0 }, ch)));
+        let g2 = graph.add_node(Box::new(GainNode::new(GainNodeOptions { gain: 1.0 }, ch)));
+
+        graph.add_edge(src_id.output(0), g1.input(0));
+        graph.add_edge(g1.output(0), g2.input(0));
+        graph.add_edge(g2.output(0), g1.input(0)); // cycle
+        graph.add_edge(g1.output(0), graph.dest_id().input(0));
+
+        let muted = graph.process(&info_at(0, 44100.));
+        assert!(!graph.cached_cycle_nodes.is_empty());
+        assert!(muted.blocks[0].is_silence() || muted.blocks[0].data_chan(0)[0] == 0.0);
+
+        graph.disconnect_between(g2, g1);
+        assert!(graph.topology_dirty);
+        let recovered = graph.process(&info_at(1, 44100.));
+        assert!(graph.cached_cycle_nodes.is_empty());
+        assert!((recovered.blocks[0].data_chan(0)[0] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn benchmark_minagi_like_65_node_graph_1000_quanta() {
+        let mut graph = AudioGraph::new(2);
+        let ch = ChannelInfo::default();
+        let sample_rate = 44100.;
+        let buf = Arc::new(AudioBuffer::from_buffers(
+            vec![vec![0.02_f32; 4096], vec![-0.02_f32; 4096]],
+            sample_rate,
+        ));
+
+        let master = graph.add_node(Box::new(GainNode::new(GainNodeOptions { gain: 0.8 }, ch)));
+        let delay = graph.add_node(Box::new(DelayNode::new(
+            DelayNodeOptions {
+                max_delay_time: 1.0,
+                delay_time: 0.05,
+            },
+            ch,
+        )));
+        graph.add_edge(master.output(0), delay.input(0));
+        graph.add_edge(delay.output(0), graph.dest_id().input(0));
+        graph.add_edge(master.output(0), graph.dest_id().input(0));
+
+        // 13 looping sources -> Biquad -> StereoPanner -> Gain -> master, plus extra gains/filters
+        for i in 0..13 {
+            let mut src = AudioBufferSourceNode::new(
+                AudioBufferSourceNodeOptions {
+                    buffer: Some(Arc::clone(&buf)),
+                    loop_enabled: true,
+                    ..Default::default()
+                },
+                ch,
+            );
+            src.message(
+                AudioNodeMessage::AudioScheduledSourceNode(
+                    AudioScheduledSourceNodeMessage::Start(0.0),
+                ),
+                sample_rate,
+            );
+            let s_id = graph.add_node(Box::new(src));
+            let f_id = graph.add_node(Box::new(BiquadFilterNode::new(
+                BiquadFilterNodeOptions::default(),
+                ch,
+                sample_rate,
+            )));
+            let p_id = graph.add_node(Box::new(StereoPannerNode::new(
+                StereoPannerOptions {
+                    pan: ((i as f32) / 6.5) - 1.0,
+                },
+                ch,
+            )));
+            let g_id = graph.add_node(Box::new(GainNode::new(
+                GainNodeOptions { gain: 0.5 },
+                ch,
+            )));
+            graph.add_edge(s_id.output(0), f_id.input(0));
+            graph.add_edge(f_id.output(0), p_id.input(0));
+            graph.add_edge(p_id.output(0), g_id.input(0));
+            graph.add_edge(g_id.output(0), master.input(0));
+        }
+
+        // Remaining nodes to match 65 nodes (20 gains, 15 filters, 14 panners, 15 sources, 1 delay)
+        for _ in 0..2 {
+            let f_id = graph.add_node(Box::new(BiquadFilterNode::new(
+                BiquadFilterNodeOptions::default(),
+                ch,
+                sample_rate,
+            )));
+            graph.add_edge(f_id.output(0), master.input(0));
+        }
+        let extra_p = graph.add_node(Box::new(StereoPannerNode::new(
+            StereoPannerOptions { pan: 0.0 },
+            ch,
+        )));
+        graph.add_edge(extra_p.output(0), master.input(0));
+        for _ in 0..6 {
+            let g_id = graph.add_node(Box::new(GainNode::new(
+                GainNodeOptions { gain: 0.1 },
+                ch,
+            )));
+            graph.add_edge(g_id.output(0), master.input(0));
+        }
+        for _ in 0..2 {
+            let s_id = graph.add_node(Box::new(AudioBufferSourceNode::new(
+                AudioBufferSourceNodeOptions::default(),
+                ch,
+            )));
+            graph.add_edge(s_id.output(0), master.input(0));
+        }
+
+        let start = Instant::now();
+        let mut peak = 0.0_f32;
+        for q in 0..1000 {
+            let out = graph.process(&info_at(q, sample_rate));
+            for ch_idx in 0..out.blocks[0].chan_count() {
+                for &s in out.blocks[0].data_chan(ch_idx) {
+                    peak = peak.max(s.abs());
+                }
+            }
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "minagi-like 65-node graph: 1000 quanta processed in {:.2} ms (peak={:.4})",
+            elapsed_ms, peak
+        );
+        assert!(peak > 0.0);
     }
 }
