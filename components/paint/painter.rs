@@ -205,9 +205,12 @@ impl Painter {
             clear_color[3] as f32,
         );
 
-        // Use same texture upload method as Gecko with ANGLE:
+        // Use same texture upload method as Gecko with ANGLE, and avoid transient PBO overhead on Adreno
+        // where persistent buffer storage is disabled in WebRender:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
-        let upload_method = if webrender_gl.get_string(RENDERER).starts_with("ANGLE") {
+        let gl_renderer = webrender_gl.get_string(RENDERER);
+        let is_adreno = gl_renderer.starts_with("Adreno");
+        let upload_method = if gl_renderer.starts_with("ANGLE") || is_adreno {
             UploadMethod::Immediate
         } else {
             UploadMethod::PixelBuffer(ONE_TIME_USAGE_HINT)
@@ -251,6 +254,8 @@ impl Painter {
                 enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
                 enable_dithering: true,
+                enable_gpu_markers: false,
+                clear_caches_with_quads: !cfg!(target_os = "android"),
                 clear_color,
                 upload_method,
                 workers,
@@ -272,7 +277,6 @@ impl Painter {
         let webrender_api = webrender_api_sender.create_api_by_client(painter_id.into());
         let webrender_document = webrender_api.add_document(rendering_context.size2d().to_i32());
 
-        let gl_renderer = webrender_gl.get_string(gleam::gl::RENDERER);
         let gl_version = webrender_gl.get_string(gleam::gl::VERSION);
         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
 

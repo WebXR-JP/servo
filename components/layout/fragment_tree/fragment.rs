@@ -128,6 +128,9 @@ pub(crate) struct ImageFragment {
     /// Whether or not this image is selected.
     #[conditional_malloc_size_of]
     pub selected: Arc<AtomicBool>,
+    /// Whether WebRender should try to promote this image (e.g., `<canvas>` or `<video>`)
+    /// to a compositor surface so frequent updates do not invalidate picture cache tiles.
+    pub prefer_compositor_surface: bool,
 }
 
 #[derive(MallocSizeOf)]

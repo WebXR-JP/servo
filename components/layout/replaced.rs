@@ -557,6 +557,7 @@ impl ReplacedContents {
                         natural_width: self.natural_size.width,
                         natural_height: self.natural_size.height,
                         selected: self.selected.clone(),
+                        prefer_compositor_surface: false,
                     }))
                 })
                 .into_iter()
@@ -574,6 +575,7 @@ impl ReplacedContents {
                     natural_width: self.natural_size.width,
                     natural_height: self.natural_size.height,
                     selected: self.selected.clone(),
+                    prefer_compositor_surface: true,
                 }))]
             },
             ReplacedContentKind::IFrame(iframe) => {
@@ -621,6 +623,7 @@ impl ReplacedContents {
                     natural_width: self.natural_size.width,
                     natural_height: self.natural_size.height,
                     selected: self.selected.clone(),
+                    prefer_compositor_surface: true,
                 }))]
             },
             ReplacedContentKind::SVGElement {
@@ -679,6 +682,7 @@ impl ReplacedContents {
                             natural_width: self.natural_size.width,
                             natural_height: self.natural_size.height,
                             selected: self.selected.clone(),
+                            prefer_compositor_surface: false,
                         }))
                     })
                     .into_iter()
