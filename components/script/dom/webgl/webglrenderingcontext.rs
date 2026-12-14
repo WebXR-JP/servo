@@ -3,11 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
-use std::{cmp, ptr};
+use std::{cmp, mem, ptr};
 
 #[cfg(feature = "webgl_backtrace")]
 use backtrace::Backtrace;
@@ -26,15 +26,15 @@ use script_bindings::reflector::{
     AssociatedMemory, Reflector, reflect_weak_referenceable_dom_object,
 };
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::{GenericSender, GenericSharedMemory};
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::webgl::WebGLError::*;
 use servo_canvas_traits::webgl::{
     AlphaTreatment, GLContextAttributes, GLLimits, GlType, Parameter, ParameterString,
     SizedDataType, TexDataType, TexFormat, TexParameter, UnpackLayout, WebGLCommand,
     WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
-    WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment,
-    webgl_channel,
+    WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLSendResult, WebGLVersion,
+    YAxisTreatment, webgl_channel,
 };
 use servo_config::pref;
 use webrender_api::ImageKey;
@@ -174,10 +174,91 @@ pub(crate) enum Operation {
     Infallible,
 }
 
+const WEBGL_BATCH_FLUSH_THRESHOLD: usize = 64;
+
+/// Batches fire-and-forget [`WebGLCommand`]s on the script thread before sending them to the
+/// WebGL thread so draw loops avoid a crossbeam wakeup/syscall per GL state update.
+#[derive(Clone, MallocSizeOf)]
+pub(crate) struct BufferedWebGLSender {
+    inner: WebGLMsgSender,
+    #[ignore_malloc_size_of = "Shared WebGL command batch"]
+    batch: Rc<RefCell<Vec<(WebGLCommand, WebGLCommandBacktrace)>>>,
+}
+
+impl BufferedWebGLSender {
+    fn new(inner: WebGLMsgSender) -> Self {
+        Self {
+            inner,
+            batch: Rc::new(RefCell::new(Vec::with_capacity(WEBGL_BATCH_FLUSH_THRESHOLD))),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn context_id(&self) -> WebGLContextId {
+        self.inner.context_id()
+    }
+
+    #[inline]
+    pub(crate) fn flush(&self) -> WebGLSendResult {
+        let mut batch = self.batch.borrow_mut();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let commands = mem::replace(&mut *batch, Vec::with_capacity(WEBGL_BATCH_FLUSH_THRESHOLD));
+        drop(batch);
+        self.inner.send_batch(commands)
+    }
+
+    #[inline]
+    pub(crate) fn send(
+        &self,
+        command: WebGLCommand,
+        backtrace: WebGLCommandBacktrace,
+    ) -> WebGLSendResult {
+        if command.is_batchable() {
+            let should_flush = {
+                let mut batch = self.batch.borrow_mut();
+                batch.push((command, backtrace));
+                batch.len() >= WEBGL_BATCH_FLUSH_THRESHOLD
+            };
+            if should_flush {
+                self.flush()
+            } else {
+                Ok(())
+            }
+        } else {
+            self.flush()?;
+            self.inner.send(command, backtrace)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
+        let _ = self.flush();
+        self.inner.set_image_key(image_key);
+    }
+
+    #[inline]
+    pub(crate) fn send_resize(
+        &self,
+        size: Size2D<u32>,
+        sender: GenericSender<Result<(), String>>,
+    ) -> WebGLSendResult {
+        self.flush()?;
+        self.inner.send_resize(size, sender)
+    }
+
+    #[inline]
+    pub(crate) fn send_remove(&self) -> WebGLSendResult {
+        let _ = self.flush();
+        self.inner.send_remove()
+    }
+}
+
 #[derive(JSTraceable, MallocSizeOf)]
 struct DroppableWebGLRenderingContext {
     #[no_trace]
-    webgl_sender: WebGLMsgSender,
+    webgl_sender: BufferedWebGLSender,
 }
 
 impl Drop for DroppableWebGLRenderingContext {
@@ -300,7 +381,7 @@ impl WebGLRenderingContext {
                 textures: Textures::new(max_combined_texture_image_units),
                 api_type: ctx_data.api_type,
                 droppable: DroppableWebGLRenderingContext {
-                    webgl_sender: ctx_data.sender,
+                    webgl_sender: BufferedWebGLSender::new(ctx_data.sender),
                 },
             }
         })
@@ -363,6 +444,8 @@ impl WebGLRenderingContext {
         let Some(window) = global.downcast::<Window>() else {
             return false;
         };
+
+        let _ = self.droppable.webgl_sender.flush();
 
         window
             .webgl_chan()
@@ -683,7 +766,7 @@ impl WebGLRenderingContext {
     }
 
     #[inline]
-    pub(crate) fn sender(&self) -> &WebGLMsgSender {
+    pub(crate) fn sender(&self) -> &BufferedWebGLSender {
         &self.droppable.webgl_sender
     }
 

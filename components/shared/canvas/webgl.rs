@@ -130,6 +130,8 @@ pub enum WebGLMsg {
     RemoveContext(WebGLContextId),
     /// Runs a WebGLCommand in a specific WebGLContext.
     WebGLCommand(WebGLContextId, WebGLCommand, WebGLCommandBacktrace),
+    /// Runs a batch of WebGLCommands in order in a specific WebGLContext.
+    WebGLCommands(WebGLContextId, Vec<(WebGLCommand, WebGLCommandBacktrace)>),
     /// Runs a WebXRCommand (WebXR layers need to be created in the WebGL
     /// thread, as they may have thread affinity).
     WebXRCommand(WebXRCommand),
@@ -212,6 +214,16 @@ impl WebGLMsgSender {
     pub fn send(&self, command: WebGLCommand, backtrace: WebGLCommandBacktrace) -> WebGLSendResult {
         self.sender
             .send(WebGLMsg::WebGLCommand(self.ctx_id, command, backtrace))
+    }
+
+    /// Send a batch of WebGLCommands in FIFO order
+    #[inline]
+    pub fn send_batch(
+        &self,
+        commands: Vec<(WebGLCommand, WebGLCommandBacktrace)>,
+    ) -> WebGLSendResult {
+        self.sender
+            .send(WebGLMsg::WebGLCommands(self.ctx_id, commands))
     }
 
     /// Set an [`ImageKey`] on this WebGL context.
@@ -657,6 +669,112 @@ pub enum WebGLCommand {
     FramebufferTextureLayer(u32, u32, Option<WebGLTextureId>, i32, i32),
     ReadBuffer(u32),
     DrawBuffers(Vec<u32>),
+}
+
+impl WebGLCommand {
+    /// Returns true if this command is a fire-and-forget state update or draw command
+    /// that can be safely queued in FIFO order until a flush boundary.
+    #[inline]
+    pub fn is_batchable(&self) -> bool {
+        matches!(
+            self,
+            Self::ActiveTexture(..)
+                | Self::BindBuffer(..)
+                | Self::BindBufferBase(..)
+                | Self::BindBufferRange(..)
+                | Self::BindFramebuffer(..)
+                | Self::BindRenderbuffer(..)
+                | Self::BindTexture(..)
+                | Self::BindVertexArray(..)
+                | Self::BindSampler(..)
+                | Self::UseProgram(..)
+                | Self::Enable(..)
+                | Self::Disable(..)
+                | Self::EnableVertexAttribArray(..)
+                | Self::DisableVertexAttribArray(..)
+                | Self::VertexAttrib(..)
+                | Self::VertexAttribI(..)
+                | Self::VertexAttribU(..)
+                | Self::VertexAttribPointer(..)
+                | Self::VertexAttribIPointer(..)
+                | Self::VertexAttribPointer2f(..)
+                | Self::VertexAttribDivisor { .. }
+                | Self::BlendColor(..)
+                | Self::BlendEquation(..)
+                | Self::BlendEquationSeparate(..)
+                | Self::BlendFunc(..)
+                | Self::BlendFuncSeparate(..)
+                | Self::ColorMask(..)
+                | Self::CullFace(..)
+                | Self::DepthFunc(..)
+                | Self::DepthMask(..)
+                | Self::DepthRange(..)
+                | Self::FrontFace(..)
+                | Self::LineWidth(..)
+                | Self::PolygonOffset(..)
+                | Self::Scissor(..)
+                | Self::SetViewport(..)
+                | Self::StencilFunc(..)
+                | Self::StencilFuncSeparate(..)
+                | Self::StencilMask(..)
+                | Self::StencilMaskSeparate(..)
+                | Self::StencilOp(..)
+                | Self::StencilOpSeparate(..)
+                | Self::PixelStorei(..)
+                | Self::Clear(..)
+                | Self::ClearColor(..)
+                | Self::ClearDepth(..)
+                | Self::ClearStencil(..)
+                | Self::ClearBufferfv(..)
+                | Self::ClearBufferiv(..)
+                | Self::ClearBufferuiv(..)
+                | Self::ClearBufferfi(..)
+                | Self::InvalidateFramebuffer(..)
+                | Self::InvalidateSubFramebuffer(..)
+                | Self::Uniform1f(..)
+                | Self::Uniform2f(..)
+                | Self::Uniform3f(..)
+                | Self::Uniform4f(..)
+                | Self::Uniform1i(..)
+                | Self::Uniform2i(..)
+                | Self::Uniform3i(..)
+                | Self::Uniform4i(..)
+                | Self::Uniform1ui(..)
+                | Self::Uniform2ui(..)
+                | Self::Uniform3ui(..)
+                | Self::Uniform4ui(..)
+                | Self::Uniform1fv(..)
+                | Self::Uniform2fv(..)
+                | Self::Uniform3fv(..)
+                | Self::Uniform4fv(..)
+                | Self::Uniform1iv(..)
+                | Self::Uniform2iv(..)
+                | Self::Uniform3iv(..)
+                | Self::Uniform4iv(..)
+                | Self::Uniform1uiv(..)
+                | Self::Uniform2uiv(..)
+                | Self::Uniform3uiv(..)
+                | Self::Uniform4uiv(..)
+                | Self::UniformMatrix2fv(..)
+                | Self::UniformMatrix3fv(..)
+                | Self::UniformMatrix4fv(..)
+                | Self::UniformMatrix2x3fv(..)
+                | Self::UniformMatrix3x2fv(..)
+                | Self::UniformMatrix2x4fv(..)
+                | Self::UniformMatrix4x2fv(..)
+                | Self::UniformMatrix3x4fv(..)
+                | Self::UniformMatrix4x3fv(..)
+                | Self::DrawArrays { .. }
+                | Self::DrawArraysInstanced { .. }
+                | Self::DrawElements { .. }
+                | Self::DrawElementsInstanced { .. }
+                | Self::DrawBuffers(..)
+                | Self::TexParameteri(..)
+                | Self::TexParameterf(..)
+                | Self::GenerateMipmap(..)
+                | Self::BlitFrameBuffer(..)
+        )
+    }
 }
 
 /// WebXR layer management

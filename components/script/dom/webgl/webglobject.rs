@@ -8,18 +8,19 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{AssociatedMemory, Reflector};
 use script_bindings::root::DomRoot;
 use script_bindings::weakref::WeakRef;
-use servo_canvas_traits::webgl::{WebGLCommand, WebGLContextId, WebGLMsgSender};
+use servo_canvas_traits::webgl::{WebGLCommand, WebGLContextId};
 
 use crate::dom::bindings::codegen::Bindings::WebGLObjectBinding::WebGLObjectMethods;
 use crate::dom::bindings::str::USVString;
-use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
-use crate::dom::webglrenderingcontext::{Operation, capture_webgl_backtrace};
+use crate::dom::webgl::webglrenderingcontext::{
+    BufferedWebGLSender, WebGLRenderingContext, Operation, capture_webgl_backtrace,
+};
 
 #[dom_struct]
 pub(crate) struct WebGLObject {
     reflector_: Reflector<AssociatedMemory>,
     #[no_trace]
-    webgl_sender: WebGLMsgSender,
+    webgl_sender: BufferedWebGLSender,
     context: WeakRef<WebGLRenderingContext>,
     label: DomRefCell<USVString>,
 }
