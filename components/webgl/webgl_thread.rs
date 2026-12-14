@@ -1898,6 +1898,13 @@ impl WebGLImpl {
                     v,
                 )
             },
+            WebGLCommand::UniformMatrix4fvSingle(uniform_id, ref v) => unsafe {
+                gl.uniform_matrix_4_f32_slice(
+                    native_uniform_location(uniform_id).as_ref(),
+                    false,
+                    v,
+                )
+            },
             WebGLCommand::UniformMatrix3x2fv(uniform_id, ref v) => unsafe {
                 gl.uniform_matrix_3x2_f32_slice(
                     native_uniform_location(uniform_id).as_ref(),

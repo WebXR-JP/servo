@@ -95,7 +95,7 @@ bitflags! {
 
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
-    stacking_context_tree: &StackingContextTree,
+    stacking_context_tree: Option<&StackingContextTree>,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
     inclusion: BoxAreaInclusion,
@@ -120,6 +120,8 @@ pub(crate) fn process_box_area_request(
         if !inclusion.contains(BoxAreaInclusion::Transforms) {
             return Some(rect_union);
         }
+
+        let stacking_context_tree = stacking_context_tree?;
 
         let Some(transform) =
             root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)

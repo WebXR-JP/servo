@@ -270,6 +270,18 @@ pub enum AudioNodeMessage {
     WaveShaperNode(WaveShaperNodeMessage),
 }
 
+impl AudioNodeMessage {
+    /// Returns true if this message only updates parameter automation/state and can be
+    /// buffered in the lock-protected pending queue while the audio context is running,
+    /// avoiding a channel wake/syscall per call on the script thread.
+    pub fn is_deferrable(&self) -> bool {
+        matches!(
+            self,
+            Self::SetParam(..) | Self::SetParamRate(..) | Self::SetParamRange(..)
+        )
+    }
+}
+
 pub struct OnEndedCallback(pub Box<dyn FnOnce() + Send + 'static>);
 
 impl OnEndedCallback {

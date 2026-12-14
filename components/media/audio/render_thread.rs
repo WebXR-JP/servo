@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use malloc_size_of_derive::MallocSizeOf;
 use servo_media_streams::{MediaSocket, MediaStreamId};
@@ -143,6 +144,7 @@ pub struct AudioRenderThread {
     pub current_time: f64,
     pub current_frame: Tick,
     pub muted: bool,
+    pub pending_node_messages: Arc<Mutex<Vec<(NodeId, AudioNodeMessage)>>>,
 }
 
 impl AudioRenderThread {
@@ -154,6 +156,7 @@ impl AudioRenderThread {
         sample_rate: f32,
         graph: AudioGraph,
         options: AudioContextOptions,
+        pending_node_messages: Arc<Mutex<Vec<(NodeId, AudioNodeMessage)>>>,
     ) -> Result<Self, AudioSinkError> {
         let sink_factory = Box::new(|| B::make_sink().map(|s| Box::new(s) as Box<dyn AudioSink>));
         let reader_factory = Box::new(|id, sample_rate| B::make_streamreader(id, sample_rate));
@@ -176,6 +179,7 @@ impl AudioRenderThread {
             current_time: 0.,
             current_frame: Tick(0),
             muted: false,
+            pending_node_messages,
         })
     }
 
@@ -189,8 +193,15 @@ impl AudioRenderThread {
         graph: AudioGraph,
         options: AudioContextOptions,
         init_sender: Sender<Result<(), AudioSinkError>>,
+        pending_node_messages: Arc<Mutex<Vec<(NodeId, AudioNodeMessage)>>>,
     ) {
-        let mut thread = match Self::prepare_thread::<B>(sender, sample_rate, graph, options) {
+        let mut thread = match Self::prepare_thread::<B>(
+            sender,
+            sample_rate,
+            graph,
+            options,
+            pending_node_messages,
+        ) {
             Ok(thread) => {
                 let _ = init_sender.send(Ok(()));
                 thread
@@ -274,7 +285,21 @@ impl AudioRenderThread {
         self.graph.add_edge(output, input)
     }
 
+    fn drain_pending_node_messages(&mut self) {
+        let pending = {
+            let mut guard = self.pending_node_messages.lock().unwrap();
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        for (id, msg) in pending {
+            self.graph.node_mut(id).message(msg, self.sample_rate);
+        }
+    }
+
     fn process(&mut self) -> Chunk {
+        self.drain_pending_node_messages();
         if self.muted {
             return Chunk::explicit_silence();
         }
@@ -294,6 +319,7 @@ impl AudioRenderThread {
     fn event_loop(&mut self, event_queue: Receiver<AudioRenderThreadMsg>) {
         let sample_rate = self.sample_rate;
         let handle_msg = move |context: &mut Self, msg: AudioRenderThreadMsg| -> bool {
+            context.drain_pending_node_messages();
             let mut break_loop = false;
             match msg {
                 AudioRenderThreadMsg::CreateNode(node_type, tx, ch) => {

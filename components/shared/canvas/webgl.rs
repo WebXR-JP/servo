@@ -404,6 +404,7 @@ pub enum WebGLCommand {
     UniformMatrix2fv(i32, Vec<f32>),
     UniformMatrix3fv(i32, Vec<f32>),
     UniformMatrix4fv(i32, Vec<f32>),
+    UniformMatrix4fvSingle(i32, [f32; 16]),
     UniformMatrix3x2fv(i32, Vec<f32>),
     UniformMatrix4x2fv(i32, Vec<f32>),
     UniformMatrix2x3fv(i32, Vec<f32>),
@@ -758,6 +759,7 @@ impl WebGLCommand {
                 | Self::UniformMatrix2fv(..)
                 | Self::UniformMatrix3fv(..)
                 | Self::UniformMatrix4fv(..)
+                | Self::UniformMatrix4fvSingle(..)
                 | Self::UniformMatrix2x3fv(..)
                 | Self::UniformMatrix3x2fv(..)
                 | Self::UniformMatrix2x4fv(..)
@@ -773,6 +775,13 @@ impl WebGLCommand {
                 | Self::TexParameterf(..)
                 | Self::GenerateMipmap(..)
                 | Self::BlitFrameBuffer(..)
+                | Self::FramebufferTexture2D(..)
+                | Self::FramebufferRenderbuffer(..)
+                | Self::FramebufferTextureLayer(..)
+                | Self::RenderbufferStorage(..)
+                | Self::RenderbufferStorageMultisample(..)
+                | Self::CopyTexImage2D(..)
+                | Self::CopyTexSubImage2D(..)
         )
     }
 }

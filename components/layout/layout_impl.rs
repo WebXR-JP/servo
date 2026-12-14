@@ -427,12 +427,16 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
-            let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
-            let inclusion = if exclude_transform_and_inline {
-                BoxAreaInclusion::empty()
+            let stacking_context_tree_ref;
+            let (stacking_context_tree, inclusion) = if exclude_transform_and_inline {
+                (None, BoxAreaInclusion::empty())
             } else {
-                BoxAreaInclusion::Transforms | BoxAreaInclusion::Inlines
+                stacking_context_tree_ref = self.stacking_context_tree.borrow();
+                let stacking_context_tree = stacking_context_tree_ref.as_ref()?;
+                (
+                    Some(stacking_context_tree),
+                    BoxAreaInclusion::Transforms | BoxAreaInclusion::Inlines,
+                )
             };
 
             process_box_area_request(self, stacking_context_tree, node, area, inclusion)

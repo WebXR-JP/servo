@@ -2436,11 +2436,77 @@ impl WebGLRenderingContext {
                 constants::FLOAT_MAT4 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val =
-                self.uniform_matrix_section(val, src_offset, src_length, transpose, 16, location)?;
-            self.send_command(WebGLCommand::UniformMatrix4fv(location.id(), val));
+            let cmd = match val {
+                Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
+                    Self::build_uniform_matrix_4fv_from_typed_array(
+                        &*v,
+                        src_offset,
+                        src_length,
+                        transpose,
+                        location,
+                    )?
+                },
+                other @ Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(_) => {
+                    let val = self.uniform_matrix_section(
+                        other, src_offset, src_length, transpose, 16, location,
+                    )?;
+                    if let Ok(mat) = <[f32; 16]>::try_from(val.as_slice()) {
+                        WebGLCommand::UniformMatrix4fvSingle(location.id(), mat)
+                    } else {
+                        WebGLCommand::UniformMatrix4fv(location.id(), val)
+                    }
+                },
+            };
+            self.send_command(cmd);
             Ok(())
         });
+    }
+
+    #[expect(unsafe_code)]
+    #[allow(deprecated)]
+    fn build_uniform_matrix_4fv_from_typed_array<S: js::typedarray::JSObjectStorage>(
+        v: &js::typedarray::TypedArray<js::typedarray::Float32, S>,
+        offset: u32,
+        length: u32,
+        transpose: bool,
+        uniform_location: &WebGLUniformLocation,
+    ) -> WebGLResult<WebGLCommand> {
+        if transpose {
+            return Err(InvalidValue);
+        }
+        // SAFETY: We do not invoke any JS engine operation while holding `slice`, and we
+        // immediately copy the required subslice into an owned array or Vec before returning.
+        let slice = unsafe { v.as_slice() }.unwrap_or(&[]);
+        let offset = offset as usize;
+        if offset > slice.len() {
+            return Err(InvalidValue);
+        }
+        let length = if length > 0 {
+            length as usize
+        } else {
+            slice.len() - offset
+        };
+        if length > slice.len() - offset {
+            return Err(InvalidValue);
+        }
+        if length < 16 || length % 16 != 0 {
+            return Err(InvalidValue);
+        }
+        if uniform_location.size().is_none() && length != 16 {
+            return Err(InvalidOperation);
+        }
+        let sub = &slice[offset..offset + length];
+        if let Ok(mat) = <[f32; 16]>::try_from(sub) {
+            Ok(WebGLCommand::UniformMatrix4fvSingle(
+                uniform_location.id(),
+                mat,
+            ))
+        } else {
+            Ok(WebGLCommand::UniformMatrix4fv(
+                uniform_location.id(),
+                sub.to_vec(),
+            ))
+        }
     }
 
     pub(crate) fn get_buffer_param(

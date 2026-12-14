@@ -134,6 +134,8 @@ pub struct AudioContext {
     listener: NodeId,
     #[ignore_malloc_size_of = "Fn"]
     make_decoder: Arc<dyn Fn() -> Box<dyn AudioDecoder> + Sync + Send>,
+    #[ignore_malloc_size_of = "Shared pending audio node messages"]
+    pending_node_messages: Arc<Mutex<Vec<(NodeId, AudioNodeMessage)>>>,
 }
 
 #[derive(Debug)]
@@ -168,6 +170,9 @@ impl AudioContext {
         let dest_node = graph.dest_id();
         let listener = graph.listener_id();
 
+        let pending_node_messages = Arc::new(Mutex::new(Vec::new()));
+        let pending_node_messages_ = pending_node_messages.clone();
+
         let (init_sender, init_receiver) = mpsc::channel();
         Builder::new()
             .name("AudioRenderThread".to_owned())
@@ -179,6 +184,7 @@ impl AudioContext {
                     graph,
                     options,
                     init_sender,
+                    pending_node_messages_,
                 )
             })
             .expect("Failed to spawn AudioRenderThread");
@@ -197,6 +203,7 @@ impl AudioContext {
             dest_node,
             listener,
             make_decoder: Arc::new(|| B::make_decoder()),
+            pending_node_messages,
         })
     }
 
@@ -239,6 +246,10 @@ impl AudioContext {
     make_state_change!(close, Closed, Close);
 
     pub fn message_node(&self, id: NodeId, msg: AudioNodeMessage) {
+        if self.state.get() == ProcessingState::Running && msg.is_deferrable() {
+            self.pending_node_messages.lock().unwrap().push((id, msg));
+            return;
+        }
         let _ = self.sender.send(AudioRenderThreadMsg::MessageNode(id, msg));
     }
 
